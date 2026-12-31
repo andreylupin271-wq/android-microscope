@@ -96,7 +96,7 @@ data class UiState(
     val peaking: Boolean = true,
     val mode: CaptureMode = CaptureMode.SUPER_RES,
     val burstFrames: Int = 8,
-    val stackFrames: Int = 9,
+    val stackFrames: Int = 60,
     /** Tilted views in a tilt series, besides the reference. */
     val tiltViews: Int = 6,
     /** The tilt series being captured, if any. */
@@ -389,18 +389,28 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun next(options: IntArray, current: Int) = options[(options.indexOf(current) + 1) % options.size]
 
-    /** Focus distances for a stack centred on the current focus, one depth of field apart. */
+    /** Focus distances for a stack: deep macro (10mm+ sweep) when 30+ slices are selected. */
     fun stackPlan(s: UiState = state.value): FloatArray {
         val l = s.lens ?: return floatArrayOf(s.focus)
         if (!l.manualFocus) return FloatArray(s.stackFrames) { s.focus }
+        val n = s.stackFrames
+        if (n >= 30 && l.focusIsMetric && s.focus > 0.2f) {
+            val startM = 1.0f / s.focus
+            val depthM = if (n >= 120) 0.012f else 0.010f
+            val endM = startM + depthM
+            val endDiopters = (1.0f / endM).coerceIn(0f, l.minFocusDiopters)
+            return FloatArray(n) { i ->
+                val t = i.toFloat() / (n - 1)
+                (s.focus + t * (endDiopters - s.focus)).coerceIn(0f, l.minFocusDiopters)
+            }
+        }
         val step = if (l.focusIsMetric) {
-            val n = s.telemetry.aperture ?: s.aperture ?: l.apertures.maxOrNull() ?: 2f
-            // Circle of confusion = 2 pixels; 20 % overlap between neighbouring slices.
-            0.8f * Optics.depthOfFieldDiopters(n, 2f * l.pixelPitchUm, l.focalMm)
+            val ap = s.telemetry.aperture ?: s.aperture ?: l.apertures.maxOrNull() ?: 2f
+            0.8f * Optics.depthOfFieldDiopters(ap, 2f * l.pixelPitchUm, l.focalMm)
         } else {
             l.minFocusDiopters * 0.03f
         }
-        return Optics.bracket(s.focus, s.stackFrames, step, l.minFocusDiopters)
+        return Optics.bracket(s.focus, n, step, l.minFocusDiopters)
     }
 
     fun shutter() {
@@ -449,7 +459,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun acquire(
         app: Application, s: UiState, g: Geometry, streams: MicroscopeCamera.Streams,
     ): Pair<MicroscopeCamera.CaptureSpec, List<YuvFrame>> {
-        // Let the jolt of pressing the shutter die away before exposing.
         progress("Hold still", 0f)
         val t0 = System.nanoTime()
         val threshold = SteadyGate.threshold(g.lens.pixelPitchUm, g.lens.focalMm, s.telemetry.exposureNs ?: 33_000_000L)
@@ -481,7 +490,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         val mode = s.mode
         var frames = captured
         var bin = spec.bin
-        // A bracket in metric diopters also yields the surface height (focus variation).
         val measure = mode == CaptureMode.FOCUS_STACK && g.lens.manualFocus && g.lens.focusIsMetric
         val rotation = g.lens.sensorOrientation
         while (true) {
@@ -564,7 +572,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         }
         camera.holdExposure(true)
 
-        // One frame, and the device orientation during its exposure; null if the phone moved.
         suspend fun take(): Pair<YuvFrame, DoubleArray>? {
             val before = tracker.track.latest() ?: return null
             show { it.copy(capturing = true) }
@@ -577,7 +584,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
             return if (lens.realtimeTimestamps && frame.timestampNs > 0) {
                 tracker.track.at(frame.timestampNs)?.let { frame to it }
             } else {
-                // Without a shared clock, accept the frame only if the phone held still throughout.
                 if (Rotations.angleBetween(before, after) > MAX_DRIFT_RAD) null else frame to after
             }
         }
@@ -586,7 +592,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
             val frames = ArrayList<YuvFrame>()
             val orientations = ArrayList<DoubleArray>()
             try {
-                // The reference: held as square to the specimen as the user can.
                 while (frames.isEmpty() && !tiltFinish) {
                     if (!tracker.steadyFor(HOLD_NS)) {
                         delay(POLL_MS)
@@ -604,7 +609,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
                     val bin = guide.wanted(tilt, direction) ?: continue
                     if (!steady) continue
                     val (f, qv) = take() ?: continue
-                    // Re-check where the view was really taken: it must still fall in that sector.
                     val (t2, d2) = Rotations.tilt(Rotations.relativeCamera(toCamera, orientations[0], qv))
                     if (guide.bin(t2, d2) != bin) continue
                     frames.add(f)
@@ -715,7 +719,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         val top = height.maxMm ?: 0f
         val share = 100f * height.validCount / (height.width * height.height)
         val picture = HeightRender.picture(height, fused.width, fused.height, approximate = true)
-        // ISO 25178-2 height parameters after plane removal (no S/L filtering): relief, not roughness.
         val params = AreaParameters.of(height)?.let {
             "; after plane removal Sa %.3f, Sq %.3f, Sz %.3f mm, Ssk %.2f, Sku %.2f".format(Locale.ROOT, it.sa, it.sq, it.sz, it.ssk, it.sku)
         } ?: ""
@@ -737,7 +740,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
             CaptureMode.FOCUS_STACK -> "Focus stack of $frames frames"
             CaptureMode.TILT -> "Reference view of a tilt series of $frames views"
         }
-        // EXIF text fields are ASCII, so no "≈" or "µ" here.
         val lens = s.lens?.label ?: ""
         val scale = umPerPx?.let {
             if (calibrated) ", %.3f um/px (calibrated)".format(Locale.ROOT, it) else ", approx. %.2f um/px (uncalibrated)".format(Locale.ROOT, it)
@@ -824,14 +826,14 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
         private const val TAG = "Microscope"
         const val MAX_ZOOM = 16f
-        private const val MAX_BIN = 4
+        private const val MAX_BIN = 8
         private const val MIN_BINNED_SIDE = 64
         private const val STEADY_TIMEOUT_MS = 1500L
 
         /** A calibration line shorter than this many sensor pixels is too imprecise to use. */
         private const val MIN_CALIBRATION_PX = 50f
         val BURST_OPTIONS = intArrayOf(4, 8, 12)
-        val STACK_OPTIONS = intArrayOf(5, 9, 15)
+        val STACK_OPTIONS = intArrayOf(9, 15, 30, 60, 100, 120)
         val TILT_OPTIONS = intArrayOf(4, 6, 8)
         const val TILT_MIN_DEG = 3.0
         const val TILT_MAX_DEG = 8.0
