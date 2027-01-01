@@ -53,8 +53,8 @@ import kotlin.math.max
 enum class TorchMode { OFF, AUTO, ON }
 
 enum class StackSpeed(val label: String, val hint: String) {
-    SLOW("ОБЫЧН", "Обычный стек (склейка на телефоне)"),
-    PC("ПК", "Сохранение всех кадров для ПК"),
+    SLOW("ОБЫЧН", "Обычный стек на телефоне"),
+    PC("ПК", "Стек + Сохранение всех кадров для ПК"),
 }
 
 data class Processing(val label: String, val progress: Float)
@@ -98,7 +98,7 @@ data class UiState(
     val mode: CaptureMode = CaptureMode.SUPER_RES,
     val stackSpeed: StackSpeed = StackSpeed.SLOW,
     val burstFrames: Int = 8,
-    val stackFrames: Int = 60,
+    val stackFrames: Int = 30,
     val tiltViews: Int = 6,
     val tilt: TiltState? = null,
     val processing: Processing? = null,
@@ -452,51 +452,45 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val pcFolder = "Microscope_PC_$stamp"
 
-        val rt = Runtime.getRuntime()
-        val freeMb = (rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())) / (1024 * 1024)
-        val stackBin = if (!saveSlices && roi.width() * roi.height() > 6_000_000 && freeMb < 420) 2 else 1
+        val roiPixels = roi.width() * roi.height()
+        val bin = if (!saveSlices && roiPixels > 6_000_000) 2 else 1
 
         val spec = MicroscopeCamera.CaptureSpec(
             focus = plan,
             burst = false,
             roi = roi,
             highQuality = true,
-            bin = stackBin,
+            bin = bin,
             fastSweep = false,
         )
 
         var stacker: StreamingStacker? = null
         var previewRgb: RgbImage? = null
-        val midIndex = n / 2
+        var savedCount = 0
 
         progress("Capturing 0 / $n", 0f)
-        camera.captureStream(spec) { index, frame ->
-            withContext(Dispatchers.Default) {
-                if (saveSlices) {
-                    saveSliceSafe(app, frame, rotation, pcFolder, index)
-                    if (index == midIndex || previewRgb == null) {
-                        previewRgb = frame.binned(2).toRgb().rotated(rotation)
-                    }
-                } else {
+        camera.captureStream(spec) { k, frame ->
+            if (saveSlices) {
+                withContext(Dispatchers.IO) {
+                    saveSliceSynchronously(app, frame, rotation, pcFolder, k)
+                }
+                savedCount++
+                if (k == n / 2 || previewRgb == null) {
+                    previewRgb = withContext(Dispatchers.Default) { frame.toRgb().rotated(rotation) }
+                }
+            } else {
+                withContext(Dispatchers.Default) {
                     if (stacker == null) {
                         stacker = StreamingStacker(frame.width, frame.height, n)
                     }
                     stacker!!.addFrame(frame)
                 }
             }
-            progress("Capturing $index / $n", 0.9f * index / n)
+            progress("Capturing $k / $n", 0.9f * k / n)
         }
 
-        progress("Finalizing", 0.92f)
-        val rgb = withContext(Dispatchers.Default) {
-            if (saveSlices) {
-                previewRgb!!
-            } else {
-                stacker!!.finish().rotated(rotation)
-            }
-        }
-        progress("Saving", 0.96f)
-        val umPerOut = s.umPerSensorPixel?.let { it * g.lens.activeArray.width() / streams.captureSize.width * stackBin }
+        progress("Saving", 0.95f)
+        val umPerOut = s.umPerSensorPixel?.let { it * g.lens.activeArray.width() / streams.captureSize.width * bin }
         val meta = CaptureMeta(
             description = describe(CaptureMode.FOCUS_STACK, n, umPerOut, s.scale?.calibrated == true, s),
             focalMm = g.lens.focalMm,
@@ -505,15 +499,20 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
             exposureNs = s.telemetry.exposureNs,
             umPerPixel = umPerOut,
         )
-        store(app, rgb, null, meta, umPerOut, "focus stack")
+
         if (saveSlices) {
-            note("Saved $n slices to Pictures/$pcFolder")
-        } else if (stackBin > 1) {
-            note("Saved at 1/$stackBin resolution to fit in memory; zoom in for 12MP")
+            previewRgb?.let { store(app, it, null, meta, umPerOut, "PC slices") }
+            note("Saved $savedCount / $n slices to Pictures/$pcFolder")
+        } else {
+            val rgb = withContext(Dispatchers.Default) {
+                stacker!!.finish().rotated(rotation)
+            }
+            store(app, rgb, null, meta, umPerOut, "streaming focus stack")
+            if (bin > 1) note("Saved at 1/$bin resolution to fit in memory; zoom in for 12MP")
         }
     }
 
-    private fun saveSliceSafe(app: Application, frame: YuvFrame, rotation: Int, folder: String, index: Int) {
+    private fun saveSliceSynchronously(app: Application, frame: YuvFrame, rotation: Int, folder: String, index: Int) {
         val rgb = frame.toRgb().rotated(rotation)
         val bmp = Bitmap.createBitmap(rgb.argb, rgb.width, rgb.height, Bitmap.Config.ARGB_8888)
         val name = "slice_%03d.jpg".format(Locale.US, index)
@@ -525,17 +524,15 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         }
         val resolver = app.contentResolver
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-        if (uri == null) {
-            bmp.recycle()
-            return
-        }
         try {
-            resolver.openOutputStream(uri)?.use { out ->
-                bmp.compress(Bitmap.CompressFormat.JPEG, 98, out)
+            if (uri != null) {
+                resolver.openOutputStream(uri)?.use { out ->
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 98, out)
+                }
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
             }
-            values.clear()
-            values.put(MediaStore.Images.Media.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
         } finally {
             bmp.recycle()
         }
