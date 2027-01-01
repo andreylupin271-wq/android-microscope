@@ -18,7 +18,7 @@ class StreamingStacker(
     private val ce = EXT / 2
 
     private val tiles = Array(totalTiles) { TileAcc() }
-    private var prevLuma: Pyramid? = null
+    private var prevLuma: List<Plane>? = null
     private var currentWarp: Affine = Affine.IDENTITY
     private var frameCount = 0
 
