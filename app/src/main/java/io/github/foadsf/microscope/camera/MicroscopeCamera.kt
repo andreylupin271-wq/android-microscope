@@ -198,13 +198,13 @@ class MicroscopeCamera(context: Context) {
     }
 
     /**
-     * Streaming capture with parallel worker consumer so fast sweeps do not stall on fusion.
+     * Streaming capture with deep buffer and generous timeout so 60-120 frame stacks never drop frames.
      */
     suspend fun captureStream(spec: CaptureSpec, onEachFrame: suspend (Int, YuvFrame) -> Unit) = withContext(dispatcher) {
         val s = session ?: error("Camera not ready")
         val ir = reader ?: error("Camera not ready")
         val l = lens ?: error("Camera not ready")
-        val frames = Channel<YuvFrame>(4)
+        val frames = Channel<YuvFrame>(16)
         while (true) ir.acquireNextImage()?.close() ?: break
         ir.setOnImageAvailableListener({ r ->
             val img = r.acquireNextImage() ?: return@setOnImageAvailableListener
@@ -242,7 +242,7 @@ class MicroscopeCamera(context: Context) {
             } else if (spec.fastSweep) {
                 for (d in spec.focus) {
                     startPreview(d)
-                    delay(28L)
+                    delay(45L)
                     s.capture(still(d, spec, ir.surface), resultCallback, handler)
                 }
             } else {
@@ -435,7 +435,7 @@ class MicroscopeCamera(context: Context) {
 
     private companion object {
         const val TAG = "MicroscopeCamera"
-        const val MAX_IMAGES = 6
-        const val FRAME_TIMEOUT_MS = 6000L
+        const val MAX_IMAGES = 10
+        const val FRAME_TIMEOUT_MS = 30000L
     }
 }
