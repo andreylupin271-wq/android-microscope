@@ -198,13 +198,15 @@ class MicroscopeCamera(context: Context) {
     }
 
     /**
-     * Streaming capture with bounded 2-frame channel so memory never piles up on 12MP frames.
+     * Strict lock-step streaming capture: waits for each frame to be processed and freed
+     * before stepping the lens to the next focus distance.
      */
     suspend fun captureStream(spec: CaptureSpec, onEachFrame: suspend (Int, YuvFrame) -> Unit) = withContext(dispatcher) {
         val s = session ?: error("Camera not ready")
         val ir = reader ?: error("Camera not ready")
         val l = lens ?: error("Camera not ready")
-        val frames = Channel<YuvFrame>(2)
+        val frames = Channel<YuvFrame>(1)
+        val stepDone = Channel<Unit>(1)
         while (true) ir.acquireNextImage()?.close() ?: break
         ir.setOnImageAvailableListener({ r ->
             val img = r.acquireNextImage() ?: return@setOnImageAvailableListener
@@ -221,6 +223,7 @@ class MicroscopeCamera(context: Context) {
             repeat(spec.focus.size) { index ->
                 val frame = withTimeout(FRAME_TIMEOUT_MS) { frames.receive() }
                 onEachFrame(index + 1, frame)
+                stepDone.trySend(Unit)
             }
         }
 
@@ -244,6 +247,7 @@ class MicroscopeCamera(context: Context) {
                     startPreview(d)
                     delay(35L)
                     s.capture(still(d, spec, ir.surface), resultCallback, handler)
+                    withTimeout(FRAME_TIMEOUT_MS) { stepDone.receive() }
                 }
             } else {
                 for (d in spec.focus) {
@@ -259,6 +263,7 @@ class MicroscopeCamera(context: Context) {
                         }
                     }
                     s.capture(still(d, spec, ir.surface), resultCallback, handler)
+                    withTimeout(FRAME_TIMEOUT_MS) { stepDone.receive() }
                 }
             }
             consumer.join()
@@ -268,6 +273,7 @@ class MicroscopeCamera(context: Context) {
         } finally {
             ir.setOnImageAvailableListener(null, null)
             frames.close()
+            stepDone.close()
             exposureLocked = exposureHeld
             startPreview()
         }
@@ -435,7 +441,7 @@ class MicroscopeCamera(context: Context) {
 
     private companion object {
         const val TAG = "MicroscopeCamera"
-        const val MAX_IMAGES = 4
+        const val MAX_IMAGES = 3
         const val FRAME_TIMEOUT_MS = 30000L
     }
 }
