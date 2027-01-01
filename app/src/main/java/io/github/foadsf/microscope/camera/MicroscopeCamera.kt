@@ -28,11 +28,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.android.asCoroutineDispatcher
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -61,7 +63,14 @@ class MicroscopeCamera(context: Context) {
 
     data class Streams(val lens: Lens, val previewSize: Size, val captureSize: Size)
 
-    class CaptureSpec(val focus: FloatArray, val burst: Boolean, val roi: Rect, val highQuality: Boolean, val bin: Int = 1)
+    class CaptureSpec(
+        val focus: FloatArray,
+        val burst: Boolean,
+        val roi: Rect,
+        val highQuality: Boolean,
+        val bin: Int = 1,
+        val fastSweep: Boolean = false,
+    )
 
     private val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val thread = HandlerThread("camera").apply { start() }
@@ -189,14 +198,13 @@ class MicroscopeCamera(context: Context) {
     }
 
     /**
-     * Streaming capture: passes each frame directly to [onEachFrame] on a worker thread and drops
-     * it immediately so memory stays constant regardless of stack length.
+     * Streaming capture with parallel worker consumer so fast sweeps do not stall on fusion.
      */
     suspend fun captureStream(spec: CaptureSpec, onEachFrame: suspend (Int, YuvFrame) -> Unit) = withContext(dispatcher) {
         val s = session ?: error("Camera not ready")
         val ir = reader ?: error("Camera not ready")
         val l = lens ?: error("Camera not ready")
-        val frames = Channel<YuvFrame>(2)
+        val frames = Channel<YuvFrame>(4)
         while (true) ir.acquireNextImage()?.close() ?: break
         ir.setOnImageAvailableListener({ r ->
             val img = r.acquireNextImage() ?: return@setOnImageAvailableListener
@@ -208,6 +216,14 @@ class MicroscopeCamera(context: Context) {
                 img.close()
             }
         }, imageHandler)
+
+        val consumer = launch(Dispatchers.Default) {
+            repeat(spec.focus.size) { index ->
+                val frame = withTimeout(FRAME_TIMEOUT_MS) { frames.receive() }
+                onEachFrame(index + 1, frame)
+            }
+        }
+
         try {
             val alreadyHeld = exposureHeld
             exposureLocked = true
@@ -223,12 +239,14 @@ class MicroscopeCamera(context: Context) {
             }
             if (spec.burst) {
                 s.captureBurst(spec.focus.map { still(it, spec, ir.surface) }, resultCallback, handler)
-                repeat(spec.focus.size) { index ->
-                    val frame = withTimeout(FRAME_TIMEOUT_MS) { frames.receive() }
-                    withContext(Dispatchers.Default) { onEachFrame(index + 1, frame) }
+            } else if (spec.fastSweep) {
+                for (d in spec.focus) {
+                    startPreview(d)
+                    delay(28L)
+                    s.capture(still(d, spec, ir.surface), resultCallback, handler)
                 }
             } else {
-                for ((index, d) in spec.focus.withIndex()) {
+                for (d in spec.focus) {
                     startPreview(d)
                     val target = d.coerceIn(0f, l.minFocusDiopters)
                     withTimeoutOrNull(1500) {
@@ -241,10 +259,12 @@ class MicroscopeCamera(context: Context) {
                         }
                     }
                     s.capture(still(d, spec, ir.surface), resultCallback, handler)
-                    val frame = withTimeout(FRAME_TIMEOUT_MS) { frames.receive() }
-                    withContext(Dispatchers.Default) { onEachFrame(index + 1, frame) }
                 }
             }
+            consumer.join()
+        } catch (t: Throwable) {
+            consumer.cancel()
+            throw t
         } finally {
             ir.setOnImageAvailableListener(null, null)
             frames.close()
@@ -282,7 +302,7 @@ class MicroscopeCamera(context: Context) {
                 pick(l.noiseModes, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)?.let { put(CaptureRequest.NOISE_REDUCTION_MODE, it) }
                 pick(l.edgeModes, CameraMetadata.EDGE_MODE_HIGH_QUALITY)?.let { put(CaptureRequest.EDGE_MODE, it) }
             } else {
-                pick(l.noiseModes, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
+                pick(l.noiseModes, CameraMetadata.NOISE_REDUCTION_MODE_OFF, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
                     ?.let { put(CaptureRequest.NOISE_REDUCTION_MODE, it) }
                 pick(l.edgeModes, CameraMetadata.EDGE_MODE_OFF, CameraMetadata.EDGE_MODE_FAST)?.let { put(CaptureRequest.EDGE_MODE, it) }
             }
@@ -415,7 +435,7 @@ class MicroscopeCamera(context: Context) {
 
     private companion object {
         const val TAG = "MicroscopeCamera"
-        const val MAX_IMAGES = 4
+        const val MAX_IMAGES = 6
         const val FRAME_TIMEOUT_MS = 6000L
     }
 }
