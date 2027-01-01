@@ -42,7 +42,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.Executor
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
-import kotlin.math.abs
 
 class MicroscopeCamera(context: Context) {
     data class Controls(
@@ -198,15 +197,15 @@ class MicroscopeCamera(context: Context) {
     }
 
     /**
-     * Strict lock-step streaming capture: waits for each frame to be processed and freed
-     * before stepping the lens to the next focus distance.
+     * Step-synchronized streaming capture: holds strictly 1 frame in memory at a time
+     * and uses a fixed 60ms lens settle delay for fast, reliable focus stepping.
      */
     suspend fun captureStream(spec: CaptureSpec, onEachFrame: suspend (Int, YuvFrame) -> Unit) = withContext(dispatcher) {
         val s = session ?: error("Camera not ready")
         val ir = reader ?: error("Camera not ready")
-        val l = lens ?: error("Camera not ready")
         val frames = Channel<YuvFrame>(1)
         val stepDone = Channel<Unit>(1)
+
         while (true) ir.acquireNextImage()?.close() ?: break
         ir.setOnImageAvailableListener({ r ->
             val img = r.acquireNextImage() ?: return@setOnImageAvailableListener
@@ -242,26 +241,11 @@ class MicroscopeCamera(context: Context) {
             }
             if (spec.burst) {
                 s.captureBurst(spec.focus.map { still(it, spec, ir.surface) }, resultCallback, handler)
-            } else if (spec.fastSweep) {
-                for (d in spec.focus) {
-                    startPreview(d)
-                    delay(35L)
-                    s.capture(still(d, spec, ir.surface), resultCallback, handler)
-                    withTimeout(FRAME_TIMEOUT_MS) { stepDone.receive() }
-                }
             } else {
-                for (d in spec.focus) {
+                for (i in spec.focus.indices) {
+                    val d = spec.focus[i]
                     startPreview(d)
-                    val target = d.coerceIn(0f, l.minFocusDiopters)
-                    withTimeoutOrNull(1500) {
-                        results.first {
-                            val asked = it.request.get(CaptureRequest.LENS_FOCUS_DISTANCE)
-                            val st = value(it, CaptureResult.LENS_STATE)
-                            val at = value(it, CaptureResult.LENS_FOCUS_DISTANCE) ?: d
-                            asked != null && abs(asked - target) < 1e-4f &&
-                                st != CameraMetadata.LENS_STATE_MOVING && (!l.focusIsMetric || abs(at - d) <= 0.1f + 0.03f * d)
-                        }
-                    }
+                    delay(if (i == 0) 90L else LENS_SETTLE_MS)
                     s.capture(still(d, spec, ir.surface), resultCallback, handler)
                     withTimeout(FRAME_TIMEOUT_MS) { stepDone.receive() }
                 }
@@ -442,6 +426,7 @@ class MicroscopeCamera(context: Context) {
     private companion object {
         const val TAG = "MicroscopeCamera"
         const val MAX_IMAGES = 3
+        const val LENS_SETTLE_MS = 60L
         const val FRAME_TIMEOUT_MS = 30000L
     }
 }
