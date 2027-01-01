@@ -31,6 +31,7 @@ import io.github.foadsf.microscope.imaging.Pipeline
 import io.github.foadsf.microscope.imaging.Scale
 import io.github.foadsf.microscope.imaging.ScaleEstimate
 import io.github.foadsf.microscope.imaging.SteadyGate
+import io.github.foadsf.microscope.imaging.StreamingStacker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -50,10 +51,6 @@ data class Processing(val label: String, val progress: Float)
 
 data class Note(val text: String, val id: Long = System.nanoTime())
 
-/**
- * A tilt series in progress: the phone's current tilt from the reference view (direction in the
- * sensor image, radians from +x towards +y), and which sectors of the ring are captured.
- */
 data class TiltState(
     val tiltDeg: Float = 0f,
     val direction: Float = 0f,
@@ -65,7 +62,6 @@ data class TiltState(
     val steady: Boolean = false,
 )
 
-/** The two ends of the measuring line, in view-normalised coordinates. */
 data class Ruler(val x0: Float = 0.3f, val y0: Float = 0.5f, val x1: Float = 0.7f, val y1: Float = 0.5f)
 
 data class UiState(
@@ -73,7 +69,6 @@ data class UiState(
     val lenses: List<Lens> = emptyList(),
     val lens: Lens? = null,
     val streams: MicroscopeCamera.Streams? = null,
-    /** Requested focus, diopters. */
     val focus: Float = 0f,
     val zoom: Float = 1f,
     val cx: Float = 0.5f,
@@ -81,25 +76,19 @@ data class UiState(
     val aperture: Float? = null,
     val torchMode: TorchMode = TorchMode.AUTO,
     val torchOn: Boolean = false,
-    /** Torch brightness step where the device supports it (see Lens.torchStrengthMax). */
     val torchLevel: Int = 1,
     val showInfo: Boolean = false,
-    /** Exposure compensation in Lens.evStep units. */
     val ev: Int = 0,
-    /** The exposure slider is open (and the live view marks clipped highlights). */
     val showExposure: Boolean = false,
     val measuring: Boolean = false,
     val ruler: Ruler = Ruler(),
-    /** The current lens's calibration against a known length, if the user made one. */
     val calibration: Calibration? = null,
     val filter: Filter = Filter.COLOUR,
     val peaking: Boolean = true,
     val mode: CaptureMode = CaptureMode.SUPER_RES,
     val burstFrames: Int = 8,
     val stackFrames: Int = 60,
-    /** Tilted views in a tilt series, besides the reference. */
     val tiltViews: Int = 6,
-    /** The tilt series being captured, if any. */
     val tilt: TiltState? = null,
     val processing: Processing? = null,
     val lastUri: Uri? = null,
@@ -110,13 +99,8 @@ data class UiState(
 ) {
     val geometry: Geometry? get() = lens?.let { Geometry(it, zoom, cx, cy) }
 
-    /** Focus distance actually reached if the HAL reports it, else the requested one. */
     val effectiveFocus: Float get() = telemetry.focusDiopters ?: focus
 
-    /**
-     * Specimen size of one active-array pixel: the thin-lens estimate, corrected by the user's
-     * calibration where there is one. Null when neither can tell.
-     */
     val scale: ScaleEstimate?
         get() {
             val l = lens ?: return null
@@ -130,7 +114,6 @@ data class UiState(
 
     val umPerSensorPixel: Float? get() = scale?.umPerSensorPixel
 
-    /** Length of the measuring line on the specimen, in µm. */
     val rulerUm: Float?
         get() {
             val g = geometry ?: return null
@@ -138,14 +121,12 @@ data class UiState(
             return g.sensorLength(ruler.x0, ruler.y0, ruler.x1, ruler.y1) * um
         }
 
-    /** Width of specimen in view, in µm. */
     val fieldOfViewUm: Float?
         get() {
             val g = geometry ?: return null
             return umPerSensorPixel?.let { it * g.uprightSensorWidth / zoom }
         }
 
-    /** Frame count for the current mode. */
     val frames: Int get() = when (mode) {
         CaptureMode.PHOTO -> 1
         CaptureMode.SUPER_RES -> burstFrames
@@ -153,11 +134,9 @@ data class UiState(
         CaptureMode.TILT -> tiltViews + 1
     }
 
-    /** Focus, zoom, pan and lens are fixed while a capture is processed or a tilt series runs. */
     val locked: Boolean get() = processing != null || tilt != null
 }
 
-/** True if this or any of its causes is an OutOfMemoryError (parallel streams may wrap it). */
 internal fun Throwable.isOutOfMemory(): Boolean = generateSequence(this) { it.cause }.take(8).any { it is OutOfMemoryError }
 
 class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
@@ -204,7 +183,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         reconcile()
     }
 
-    /** Called on the GL thread whenever the renderer creates its SurfaceTexture. */
     fun onTexture(st: SurfaceTexture) {
         viewModelScope.launch {
             texture = st
@@ -231,7 +209,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 lens = lens,
                 streams = null,
-                // Start at the closest focus: that is where a microscope lives.
                 focus = if (lens.manualFocus) lens.minFocusDiopters else 0f,
                 aperture = lens.apertures.maxOrNull(),
                 cx = cx,
@@ -269,7 +246,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         pushControls()
     }
 
-    /** Pan by a drag of (dx, dy) in view-normalised units. */
     fun pan(dx: Float, dy: Float) {
         val l = state.value.lens ?: return
         state.update {
@@ -284,7 +260,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         pushControls()
     }
 
-    /** Tap-to-focus at view-normalised (vx, vy): one AF sweep there, then manual from the result. */
     fun focusAt(vx: Float, vy: Float) {
         val s = state.value
         val g = s.geometry ?: return
@@ -327,17 +302,12 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
 
     fun toggleMeasure() = state.update { it.copy(measuring = !it.measuring) }
 
-    /** Moves end [end] (0 or 1) of the measuring line to view-normalised (vx, vy). */
     fun moveRuler(end: Int, vx: Float, vy: Float) = state.update {
         val x = vx.coerceIn(0f, 1f)
         val y = vy.coerceIn(0f, 1f)
         it.copy(ruler = if (end == 0) it.ruler.copy(x0 = x, y0 = y) else it.ruler.copy(x1 = x, y1 = y))
     }
 
-    /**
-     * Calibrates the current lens at the current focus: the measuring line spans [knownUm] on the
-     * specimen. Returns false if the line is too short to calibrate against.
-     */
     fun calibrate(knownUm: Float): Boolean {
         val s = state.value
         val lens = s.lens ?: return false
@@ -357,7 +327,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         state.update { it.copy(calibration = null) }
     }
 
-    /** Plain-text report of the device and every lens the app found, for bug reports. */
     fun diagnostics(): String = Diagnostics.report(getApplication(), state.value)
 
     fun cycleAperture() {
@@ -389,7 +358,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun next(options: IntArray, current: Int) = options[(options.indexOf(current) + 1) % options.size]
 
-    /** Focus distances for a stack: deep macro (10mm+ sweep) when 30+ slices are selected. */
     fun stackPlan(s: UiState = state.value): FloatArray {
         val l = s.lens ?: return floatArrayOf(s.focus)
         if (!l.manualFocus) return FloatArray(s.stackFrames) { s.focus }
@@ -426,8 +394,12 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         val app = getApplication<Application>()
         viewModelScope.launch {
             try {
-                val (spec, frames) = acquire(app, s, g, streams)
-                develop(app, s, g, streams, spec, frames)
+                if (mode == CaptureMode.FOCUS_STACK && s.stackFrames > 1) {
+                    captureStreamingStack(app, s, g, streams)
+                } else {
+                    val (spec, frames) = acquire(app, s, g, streams)
+                    develop(app, s, g, streams, spec, frames)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -443,6 +415,56 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Streaming focus stack: fuses every frame into Laplacian accumulators right after capture
+     * and discards the raw frame buffer so 60-120 full-res frames fit in memory without 1/2 binning.
+     */
+    private suspend fun captureStreamingStack(
+        app: Application, s: UiState, g: Geometry, streams: MicroscopeCamera.Streams
+    ) {
+        progress("Hold still", 0f)
+        val threshold = SteadyGate.threshold(g.lens.pixelPitchUm, g.lens.focalMm, s.telemetry.exposureNs ?: 33_000_000L)
+        SteadyHold.await(app, threshold, STEADY_TIMEOUT_MS)
+
+        var bin = 1
+        while (true) {
+            val spec = specFor(s, g, streams, bin)
+            val n = spec.focus.size
+            val roiW = spec.roi.width() / bin
+            val roiH = spec.roi.height() / bin
+            try {
+                val stacker = StreamingStacker(roiW, roiH, n)
+                progress("Capturing & fusing", 0f)
+                camera.captureStream(spec) { k, frame ->
+                    stacker.addFrame(frame)
+                    progress("Slice $k / $n", 0.85f * k / n)
+                }
+                progress("Finalizing stack", 0.85f)
+                val rgb = withContext(Dispatchers.Default) {
+                    stacker.finish { p -> progress("Finalizing stack", 0.85f + 0.10f * p) }
+                        .rotated(g.lens.sensorOrientation)
+                }
+                progress("Saving", 0.95f)
+                val umPerOut = s.umPerSensorPixel?.let { it * g.lens.activeArray.width() / streams.captureSize.width * bin }
+                val meta = CaptureMeta(
+                    description = describe(CaptureMode.FOCUS_STACK, n, umPerOut, s.scale?.calibrated == true, s),
+                    focalMm = g.lens.focalMm,
+                    fNumber = s.telemetry.aperture ?: s.aperture,
+                    iso = s.telemetry.iso,
+                    exposureNs = s.telemetry.exposureNs,
+                    umPerPixel = umPerOut,
+                )
+                store(app, rgb, null, meta, umPerOut, "streaming focus stack")
+                if (bin > 1) note("Saved at 1/$bin resolution to fit in memory; zoom in for full detail")
+                return
+            } catch (e: Throwable) {
+                if (!e.isOutOfMemory() || bin >= MAX_BIN) throw e
+                bin *= 2
+                Log.w(TAG, "out of memory in streaming stack; retrying at 1/$bin resolution")
+            }
+        }
+    }
+
     private fun specFor(s: UiState, g: Geometry, streams: MicroscopeCamera.Streams, bin: Int) = MicroscopeCamera.CaptureSpec(
         focus = if (s.mode == CaptureMode.FOCUS_STACK) stackPlan(s) else FloatArray(s.frames) { s.focus },
         burst = s.mode != CaptureMode.FOCUS_STACK,
@@ -451,11 +473,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         bin = bin,
     )
 
-    /**
-     * Waits for the phone to settle, then captures. If the frames themselves do not fit in memory
-     * (a large sensor at low zoom), captures again with every 2 × 2 block averaged: the same field
-     * at half the resolution.
-     */
     private suspend fun acquire(
         app: Application, s: UiState, g: Geometry, streams: MicroscopeCamera.Streams,
     ): Pair<MicroscopeCamera.CaptureSpec, List<YuvFrame>> {
@@ -479,10 +496,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /**
-     * Processes and saves [frames]. If processing runs out of memory, the same frames are binned
-     * 2 × 2 and processed again: no second exposure, and the scale follows.
-     */
     private suspend fun develop(
         app: Application, s: UiState, g: Geometry, streams: MicroscopeCamera.Streams,
         spec: MicroscopeCamera.CaptureSpec, captured: List<YuvFrame>,
@@ -539,12 +552,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /**
-     * A tilt series: a reference view, then one view per sector of the tilt ring, each taken
-     * automatically once the phone is held steady there. Exposure stays locked throughout. A second
-     * press of the shutter ends the series early; with fewer than two tilted views it is dropped.
-     * Then [PlaneParallax] measures the relief, with each view's rotation from the gyroscope.
-     */
     private fun startTilt() {
         val s = state.value
         val streams = s.streams ?: return
@@ -692,7 +699,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         tiltJob = null
     }
 
-    /** Saves [rgb] (and [height], if it has any heights) and shows the result. */
     private suspend fun store(app: Application, rgb: RgbImage, height: HeightMap?, meta: CaptureMeta, umPerOut: Float?, method: String) {
         val (uri, thumb) = withContext(Dispatchers.IO) {
             val bmp = Bitmap.createBitmap(rgb.argb, rgb.width, rgb.height, Bitmap.Config.ARGB_8888)
@@ -709,10 +715,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         note("Saved ${rgb.width} × ${rgb.height}$extra to Pictures/Microscope")
     }
 
-    /**
-     * Saves the height map as a picture beside the fused one ([stem]_height.jpg) and, when the lateral
-     * scale is known, as a point cloud in Documents/Microscope ([stem].ply).
-     */
     private fun saveHeight(
         app: Application, stem: String, height: HeightMap, rgb: RgbImage, fused: Bitmap, meta: CaptureMeta, umPerOut: Float?, method: String,
     ) {
@@ -728,7 +730,7 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         picture.recycle()
         if (umPerOut != null) {
             val umPerCell = umPerOut * height.step
-            Gallery.saveDocument(app, "$stem.ply", "application/octet-stream", HeightRender.ply(height, rgb, umPerCell, method))
+            Gallery.saveDocument(app, "$stem.ply", "text/plain", HeightRender.ply(height, rgb, umPerCell, method))
             Gallery.saveDocument(app, "$stem.gsf", "application/octet-stream", Gsf.encode(height, umPerCell, "Microscope: surface height by $method"))
         }
     }
@@ -758,10 +760,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearNote(id: Long) = state.update { if (it.note?.id == id) it.copy(note = null) else it }
 
-    /**
-     * Latches the torch on after about a second of a dark scene (EV100 < 5, i.e. dim indoor light).
-     * It never switches itself off: the torch lights the scene, so the meter can no longer tell.
-     */
     private fun autoTorch(t: MicroscopeCamera.Telemetry) {
         val s = state.value
         if (s.torchMode != TorchMode.AUTO || s.torchOn || s.lens?.hasFlash != true || s.processing != null) return
@@ -783,7 +781,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         camera.setControls(MicroscopeCamera.Controls(s.focus, s.aperture, s.torchOn, s.torchLevel, s.ev, g.cropRegion()))
     }
 
-    /** Opens or closes the camera to match permission, lifecycle, surface and lens. */
     private fun reconcile() {
         val s = state.value
         val st = texture
@@ -829,8 +826,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         private const val MAX_BIN = 8
         private const val MIN_BINNED_SIDE = 64
         private const val STEADY_TIMEOUT_MS = 1500L
-
-        /** A calibration line shorter than this many sensor pixels is too imprecise to use. */
         private const val MIN_CALIBRATION_PX = 50f
         val BURST_OPTIONS = intArrayOf(4, 8, 12)
         val STACK_OPTIONS = intArrayOf(9, 15, 30, 60, 100, 120)
@@ -839,8 +834,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         const val TILT_MAX_DEG = 8.0
         private const val HOLD_NS = 150_000_000L
         private const val POLL_MS = 30L
-
-        /** Largest rotation during a capture when frame and gyro clocks differ (≈ 0.17°). */
         private const val MAX_DRIFT_RAD = 0.003
     }
 }
