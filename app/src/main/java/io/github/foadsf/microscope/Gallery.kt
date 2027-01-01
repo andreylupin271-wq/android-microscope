@@ -37,7 +37,7 @@ object Gallery {
 
         // ExifInterface edits files in place, so build the JPEG in the app cache first.
         val tmp = File.createTempFile(stem, ".jpg", context.cacheDir)
-        tmp.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+        tmp.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 100, it) }
         ExifInterface(tmp.absolutePath).apply {
             val stamp = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(now)
             setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, stamp)
