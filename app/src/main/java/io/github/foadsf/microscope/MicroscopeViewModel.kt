@@ -17,9 +17,11 @@ import io.github.foadsf.microscope.camera.Lens
 import io.github.foadsf.microscope.camera.LensCatalog
 import io.github.foadsf.microscope.camera.MicroscopeCamera
 import io.github.foadsf.microscope.gl.Filter
+import io.github.foadsf.microscope.imaging.Affine
 import io.github.foadsf.microscope.imaging.AreaParameters
 import io.github.foadsf.microscope.imaging.Calibration
 import io.github.foadsf.microscope.imaging.CaptureMode
+import io.github.foadsf.microscope.imaging.DepthFromFocus
 import io.github.foadsf.microscope.imaging.Gsf
 import io.github.foadsf.microscope.imaging.HeightMap
 import io.github.foadsf.microscope.imaging.Intrinsics
@@ -38,11 +40,16 @@ import io.github.foadsf.microscope.imaging.toRgb
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -53,8 +60,8 @@ import kotlin.math.max
 enum class TorchMode { OFF, AUTO, ON }
 
 enum class StackSpeed(val label: String, val hint: String) {
-    SLOW("ОБЫЧН", "Обычный режим (Шумодав ВКЛ)"),
-    PC("ПК", "Обычный + Сохранение кадров для ПК"),
+    SLOW("ОБЫЧН", "Обычный стек (склейка на телефоне)"),
+    PC("ПК", "Стек + сохранение кадров для ПК"),
 }
 
 data class Processing(val label: String, val progress: Float)
@@ -451,6 +458,7 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         val rotation = g.lens.sensorOrientation
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val pcFolder = "Microscope_PC_$stamp"
+        val measureHeight = g.lens.manualFocus && g.lens.focusIsMetric && n >= 3
 
         val spec = MicroscopeCamera.CaptureSpec(
             focus = plan,
@@ -462,24 +470,61 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         )
 
         var stacker: StreamingStacker? = null
+        val smallFrames = ArrayList<YuvFrame>(n)
+        val saveJobs = ArrayList<Job>(n)
+        val savePermits = Semaphore(3)
+
         progress("Capturing 0 / $n", 0f)
-        camera.captureStream(spec) { k, frame ->
-            withContext(Dispatchers.Default) {
-                if (stacker == null) {
-                    stacker = StreamingStacker(frame.width, frame.height, n)
+        coroutineScope {
+            camera.captureStream(spec) { index, frame ->
+                withContext(Dispatchers.Default) {
+                    if (stacker == null) {
+                        stacker = StreamingStacker(frame.width, frame.height, n)
+                    }
+                    stacker!!.addFrame(frame)
+                    if (measureHeight) {
+                        smallFrames.add(frame.binned(4))
+                    }
                 }
-                stacker!!.addFrame(frame)
                 if (saveSlices) {
-                    saveSliceForPc(app, frame, rotation, pcFolder, k)
+                    val bmp = withContext(Dispatchers.Default) {
+                        val rgbSlice = frame.toRgb().rotated(rotation)
+                        Bitmap.createBitmap(rgbSlice.argb, rgbSlice.width, rgbSlice.height, Bitmap.Config.ARGB_8888)
+                    }
+                    val job = launch(Dispatchers.IO) {
+                        savePermits.withPermit {
+                            saveBitmapSliceForPc(app, bmp, pcFolder, index)
+                        }
+                    }
+                    saveJobs.add(job)
                 }
+                progress("Capturing $index / $n", 0.85f * index / n)
             }
-            progress("Capturing $k / $n", 0.9f * k / n)
+
+            if (saveJobs.isNotEmpty()) {
+                progress("Saving slices for PC", 0.88f)
+                saveJobs.awaitAll()
+            }
         }
 
-        progress("Finalizing", 0.92f)
+        progress("Finalizing", 0.90f)
         val rgb = withContext(Dispatchers.Default) {
             stacker!!.finish().rotated(rotation)
         }
+
+        val height = if (measureHeight && smallFrames.size == n) {
+            progress("Measuring height", 0.93f)
+            withContext(Dispatchers.Default) {
+                runCatching {
+                    val identityWarps = List(n) { Affine.IDENTITY }
+                    DepthFromFocus.estimate(smallFrames, identityWarps, plan) {}.rotated(rotation)
+                }.getOrNull()
+            }
+        } else {
+            null
+        }
+        smallFrames.clear()
+
         progress("Saving", 0.96f)
         val umPerOut = s.umPerSensorPixel?.let { it * g.lens.activeArray.width() / streams.captureSize.width }
         val meta = CaptureMeta(
@@ -490,31 +535,33 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
             exposureNs = s.telemetry.exposureNs,
             umPerPixel = umPerOut,
         )
-        store(app, rgb, null, meta, umPerOut, "streaming focus stack")
+        store(app, rgb, height, meta, umPerOut, "focus variation")
         if (saveSlices) {
             note("Saved $n slices to Pictures/$pcFolder")
         }
     }
 
-    private fun saveSliceForPc(app: Application, frame: YuvFrame, rotation: Int, folder: String, index: Int) {
-        val rgb = frame.toRgb().rotated(rotation)
-        val bmp = Bitmap.createBitmap(rgb.argb, rgb.width, rgb.height, Bitmap.Config.ARGB_8888)
-        val name = "slice_%03d.jpg".format(Locale.US, index)
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, name)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/" + folder)
-            put(MediaStore.Images.Media.IS_PENDING, 1)
-        }
-        val resolver = app.contentResolver
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
+    private fun saveBitmapSliceForPc(app: Application, bmp: Bitmap, folder: String, index: Int) {
         try {
-            resolver.openOutputStream(uri)?.use { out ->
-                bmp.compress(Bitmap.CompressFormat.JPEG, 100, out)
+            val name = "slice_%03d.jpg".format(Locale.US, index)
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/" + folder)
+                put(MediaStore.Images.Media.IS_PENDING, 1)
             }
-            values.clear()
-            values.put(MediaStore.Images.Media.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
+            val resolver = app.contentResolver
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 98, out)
+                }
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            } catch (e: Exception) {
+                resolver.delete(uri, null, null)
+            }
         } finally {
             bmp.recycle()
         }
@@ -741,7 +788,8 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
             uri to thumb
         }
         state.update { it.copy(lastUri = uri, thumbnail = thumb) }
-        note("Saved ${rgb.width} × ${rgb.height} to Pictures/Microscope")
+        val extra = if (height != null && height.validCount > 0) " + height map" else ""
+        note("Saved ${rgb.width} × ${rgb.height}$extra to Pictures/Microscope")
     }
 
     private fun saveHeight(
