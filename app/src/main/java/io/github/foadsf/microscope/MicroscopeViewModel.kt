@@ -53,9 +53,8 @@ import kotlin.math.max
 enum class TorchMode { OFF, AUTO, ON }
 
 enum class StackSpeed(val label: String, val hint: String) {
-    SLOW("МЕДЛ", "Медленный (Шумодав ВКЛ)"),
-    FAST("БЫСТРО", "Быстрый (Без шумодава)"),
-    PC("ПК", "Турбо + Сохранение кадров для ПК"),
+    SLOW("ОБЫЧН", "Обычный режим (Шумодав ВКЛ)"),
+    PC("ПК", "Обычный + Сохранение кадров для ПК"),
 }
 
 data class Processing(val label: String, val progress: Float)
@@ -97,7 +96,7 @@ data class UiState(
     val filter: Filter = Filter.COLOUR,
     val peaking: Boolean = true,
     val mode: CaptureMode = CaptureMode.SUPER_RES,
-    val stackSpeed: StackSpeed = StackSpeed.FAST,
+    val stackSpeed: StackSpeed = StackSpeed.SLOW,
     val burstFrames: Int = 8,
     val stackFrames: Int = 60,
     val tiltViews: Int = 6,
@@ -440,15 +439,11 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun captureStreamingStack(
         app: Application, s: UiState, g: Geometry, streams: MicroscopeCamera.Streams,
     ) {
-        val speed = s.stackSpeed
-        val fastMode = speed != StackSpeed.SLOW
-        val saveSlices = speed == StackSpeed.PC
+        val saveSlices = s.stackSpeed == StackSpeed.PC
 
-        if (!fastMode) {
-            progress("Hold still", 0f)
-            val threshold = SteadyGate.threshold(g.lens.pixelPitchUm, g.lens.focalMm, s.telemetry.exposureNs ?: 33_000_000L)
-            SteadyHold.await(app, threshold, STEADY_TIMEOUT_MS)
-        }
+        progress("Hold still", 0f)
+        val threshold = SteadyGate.threshold(g.lens.pixelPitchUm, g.lens.focalMm, s.telemetry.exposureNs ?: 33_000_000L)
+        SteadyHold.await(app, threshold, STEADY_TIMEOUT_MS)
 
         val plan = stackPlan(s)
         val n = plan.size
@@ -461,8 +456,9 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
             focus = plan,
             burst = false,
             roi = roi,
-            highQuality = !fastMode,
+            highQuality = true,
             bin = 1,
+            fastSweep = false,
         )
 
         var stacker: StreamingStacker? = null
@@ -474,10 +470,10 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 stacker!!.addFrame(frame)
                 if (saveSlices) {
-                    saveSliceForPc(app, frame, rotation, pcFolder, k + 1)
+                    saveSliceForPc(app, frame, rotation, pcFolder, k)
                 }
             }
-            progress("Capturing ${k + 1} / $n", 0.9f * (k + 1) / n)
+            progress("Capturing $k / $n", 0.9f * k / n)
         }
 
         progress("Finalizing", 0.92f)
@@ -514,7 +510,7 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
         try {
             resolver.openOutputStream(uri)?.use { out ->
-                bmp.compress(Bitmap.CompressFormat.JPEG, 98, out)
+                bmp.compress(Bitmap.CompressFormat.JPEG, 100, out)
             }
             values.clear()
             values.put(MediaStore.Images.Media.IS_PENDING, 0)
