@@ -69,21 +69,24 @@ object Pipeline {
      * Returned warps map reference coordinates to each frame's coordinates.
      */
     fun alignChained(frames: List<YuvFrame>, refIndex: Int, progress: (Float) -> Unit = {}): List<Affine> {
-        // Pair k registers frame k (the one nearer the reference) to its outer neighbour.
         val pairs = frames.indices.filter { it != refIndex }.map { i -> (if (i > refIndex) i - 1 else i + 1) to i }
         val done = AtomicInteger()
-        val steps = concurrently(pairs.size, frames[0]) { k ->
+        val steps = arrayOfNulls<Affine>(pairs.size)
+        // Process sequentially to avoid holding multiple float pyramids in heap memory simultaneously.
+        for (k in pairs.indices) {
             val (inner, outer) = pairs[k]
-            Aligner.align(Aligner.pyramid(frames[inner].lumaPlane()), Aligner.pyramid(frames[outer].lumaPlane())).also {
-                progress(done.incrementAndGet().toFloat() / pairs.size)
-            }
+            steps[k] = Aligner.align(
+                Aligner.pyramid(frames[inner].lumaPlane()),
+                Aligner.pyramid(frames[outer].lumaPlane())
+            )
+            progress(done.incrementAndGet().toFloat() / pairs.size)
         }
         val warps = arrayOfNulls<Affine>(frames.size)
         warps[refIndex] = Affine.IDENTITY
         for (direction in intArrayOf(1, -1)) {
             var i = refIndex + direction
             while (i in frames.indices) {
-                val step = steps[pairs.indexOfFirst { it.second == i }] // inner coords -> frame i coords
+                val step = steps[pairs.indexOfFirst { it.second == i }]!!
                 warps[i] = step.compose(warps[i - direction]!!)
                 i += direction
             }
@@ -100,10 +103,7 @@ object Pipeline {
         val perTask = 2L * like.width * like.height * 6
         val rt = Runtime.getRuntime()
         val free = rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())
-        val workers = (free / 2 / perTask).toInt().coerceIn(1, minOf(n, rt.availableProcessors()))
-        // With memory for only one task at a time (large frames on a phone), run them in turn on
-        // this thread: inside a one-thread pool every parallelFor would run sequentially too, and
-        // all but one core would sit idle.
+        val workers = (free / 3 / perTask).toInt().coerceIn(1, minOf(n, rt.availableProcessors()))
         if (workers == 1) return List(n) { task(it) }
         val results = arrayOfNulls<Any>(n)
         val pool = ForkJoinPool(workers)
