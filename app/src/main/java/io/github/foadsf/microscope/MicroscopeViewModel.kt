@@ -19,22 +19,22 @@ import io.github.foadsf.microscope.camera.MicroscopeCamera
 import io.github.foadsf.microscope.gl.Filter
 import io.github.foadsf.microscope.imaging.AreaParameters
 import io.github.foadsf.microscope.imaging.Calibration
-import io.github.foadsf.microscope.imaging.Gsf
 import io.github.foadsf.microscope.imaging.CaptureMode
+import io.github.foadsf.microscope.imaging.Gsf
 import io.github.foadsf.microscope.imaging.HeightMap
 import io.github.foadsf.microscope.imaging.Intrinsics
+import io.github.foadsf.microscope.imaging.Optics
+import io.github.foadsf.microscope.imaging.Pipeline
 import io.github.foadsf.microscope.imaging.PlaneParallax
+import io.github.foadsf.microscope.imaging.RgbImage
 import io.github.foadsf.microscope.imaging.Rotations
+import io.github.foadsf.microscope.imaging.Scale
+import io.github.foadsf.microscope.imaging.ScaleEstimate
+import io.github.foadsf.microscope.imaging.SteadyGate
 import io.github.foadsf.microscope.imaging.StreamingStacker
 import io.github.foadsf.microscope.imaging.TiltGuide
 import io.github.foadsf.microscope.imaging.YuvFrame
 import io.github.foadsf.microscope.imaging.toRgb
-import io.github.foadsf.microscope.imaging.RgbImage
-import io.github.foadsf.microscope.imaging.Optics
-import io.github.foadsf.microscope.imaging.Pipeline
-import io.github.foadsf.microscope.imaging.Scale
-import io.github.foadsf.microscope.imaging.ScaleEstimate
-import io.github.foadsf.microscope.imaging.SteadyGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -52,10 +52,10 @@ import kotlin.math.max
 
 enum class TorchMode { OFF, AUTO, ON }
 
-enum class StackSpeed(val label: String, val noteText: String) {
-    SLOW("МЕДЛ", "Режим: Медленный (Шумодав ВКЛ)"),
-    FAST("БЫСТРО", "Режим: Быстрый (Без шумодава)"),
-    PC("ПК", "Режим: Турбо + Сохранение кадров для ПК"),
+enum class StackSpeed(val label: String, val hint: String) {
+    SLOW("МЕДЛ", "Медленный (Шумодав ВКЛ)"),
+    FAST("БЫСТРО", "Быстрый (Без шумодава)"),
+    PC("ПК", "Турбо + Сохранение кадров для ПК"),
 }
 
 data class Processing(val label: String, val progress: Float)
@@ -355,7 +355,7 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
     fun cycleStackSpeed() {
         val next = StackSpeed.entries[(state.value.stackSpeed.ordinal + 1) % StackSpeed.entries.size]
         state.update { it.copy(stackSpeed = next) }
-        note(next.noteText)
+        note(next.hint)
     }
 
     fun togglePeaking() = state.update { it.copy(peaking = !it.peaking) }
@@ -384,8 +384,8 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
             val startM = 1.0f / s.focus
             val depthM = when {
                 n >= 120 -> 0.012f
-                n >= 60 -> 0.010f
-                else -> 0.006f
+                n == 40 -> 0.006f
+                else -> 0.010f
             }
             val endM = startM + depthM
             val endDiopters = (1.0f / endM).coerceIn(0f, l.minFocusDiopters)
@@ -416,7 +416,7 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         val app = getApplication<Application>()
         viewModelScope.launch {
             try {
-                if (mode == CaptureMode.FOCUS_STACK && s.stackFrames > 1) {
+                if (mode == CaptureMode.FOCUS_STACK) {
                     captureStreamingStack(app, s, g, streams)
                 } else {
                     val (spec, frames) = acquire(app, s, g, streams)
@@ -438,14 +438,11 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun captureStreamingStack(
-        app: Application,
-        s: UiState,
-        g: Geometry,
-        streams: MicroscopeCamera.Streams,
+        app: Application, s: UiState, g: Geometry, streams: MicroscopeCamera.Streams,
     ) {
-        val fastMode = s.stackSpeed != StackSpeed.SLOW
-        val saveSlicesForPc = s.stackSpeed == StackSpeed.PC
-        val pcFolder = "Microscope_PC_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val speed = s.stackSpeed
+        val fastMode = speed != StackSpeed.SLOW
+        val saveSlices = speed == StackSpeed.PC
 
         if (!fastMode) {
             progress("Hold still", 0f)
@@ -453,39 +450,41 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
             SteadyHold.await(app, threshold, STEADY_TIMEOUT_MS)
         }
 
+        val plan = stackPlan(s)
+        val n = plan.size
+        val roi = g.captureRoi(streams.captureSize)
+        val rotation = g.lens.sensorOrientation
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val pcFolder = "Microscope_PC_$stamp"
+
         val spec = MicroscopeCamera.CaptureSpec(
-            focus = stackPlan(s),
+            focus = plan,
             burst = false,
-            roi = g.captureRoi(streams.captureSize),
+            roi = roi,
             highQuality = !fastMode,
             bin = 1,
         )
-        val n = spec.focus.size
-        val stacker = StreamingStacker()
-        val rotation = g.lens.sensorOrientation
-        val t0 = System.nanoTime()
 
-        progress(if (fastMode) "Fast stack 0 / $n" else "Stacking 0 / $n", 0.02f)
-
-        camera.captureStream(spec) { idx, frame ->
+        var stacker: StreamingStacker? = null
+        progress("Capturing 0 / $n", 0f)
+        camera.captureStream(spec) { k, frame ->
             withContext(Dispatchers.Default) {
-                stacker.addFrame(frame)
-                if (saveSlicesForPc) {
-                    saveSliceForPc(app, frame, rotation, pcFolder, idx + 1)
+                if (stacker == null) {
+                    stacker = StreamingStacker(frame.width, frame.height, n)
+                }
+                stacker!!.addFrame(frame)
+                if (saveSlices) {
+                    saveSliceForPc(app, frame, rotation, pcFolder, k + 1)
                 }
             }
-            val done = idx + 1
-            val label = if (saveSlicesForPc) "PC Stack $done / $n" else if (fastMode) "Fast $done / $n" else "Stacking $done / $n"
-            progress(label, 0.05f + 0.85f * done / n)
+            progress("Capturing ${k + 1} / $n", 0.9f * (k + 1) / n)
         }
 
-        progress("Developing", 0.92f)
+        progress("Finalizing", 0.92f)
         val rgb = withContext(Dispatchers.Default) {
-            stacker.finish().rotated(rotation)
+            stacker!!.finish().rotated(rotation)
         }
-        Log.i(TAG, "STREAMING_STACK: $n frames -> ${rgb.width}x${rgb.height} in ${(System.nanoTime() - t0) / 1_000_000} ms")
         progress("Saving", 0.96f)
-
         val umPerOut = s.umPerSensorPixel?.let { it * g.lens.activeArray.width() / streams.captureSize.width }
         val meta = CaptureMeta(
             description = describe(CaptureMode.FOCUS_STACK, n, umPerOut, s.scale?.calibrated == true, s),
@@ -496,41 +495,38 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
             umPerPixel = umPerOut,
         )
         store(app, rgb, null, meta, umPerOut, "streaming focus stack")
-        if (saveSlicesForPc) {
-            note("Saved ${rgb.width}×${rgb.height} + $n slices in Pictures/$pcFolder")
+        if (saveSlices) {
+            note("Saved $n slices to Pictures/$pcFolder")
         }
     }
 
-    private fun saveSliceForPc(app: Application, frame: YuvFrame, rotation: Int, folderName: String, index: Int) {
+    private fun saveSliceForPc(app: Application, frame: YuvFrame, rotation: Int, folder: String, index: Int) {
         val rgb = frame.toRgb().rotated(rotation)
         val bmp = Bitmap.createBitmap(rgb.argb, rgb.width, rgb.height, Bitmap.Config.ARGB_8888)
-        val fileName = String.format(Locale.US, "slice_%03d.jpg", index)
-        val resolver = app.contentResolver
+        val name = "slice_%03d.jpg".format(Locale.US, index)
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+            put(MediaStore.Images.Media.DISPLAY_NAME, name)
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/" + folderName)
+            put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/" + folder)
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-        if (uri != null) {
-            try {
-                resolver.openOutputStream(uri)?.use { out ->
-                    bmp.compress(Bitmap.CompressFormat.JPEG, 98, out)
-                }
-                values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-            } catch (_: Exception) {
-                resolver.delete(uri, null, null)
+        val resolver = app.contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
+        try {
+            resolver.openOutputStream(uri)?.use { out ->
+                bmp.compress(Bitmap.CompressFormat.JPEG, 98, out)
             }
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+        } finally {
+            bmp.recycle()
         }
-        bmp.recycle()
     }
 
     private fun specFor(s: UiState, g: Geometry, streams: MicroscopeCamera.Streams, bin: Int) = MicroscopeCamera.CaptureSpec(
-        focus = if (s.mode == CaptureMode.FOCUS_STACK) stackPlan(s) else FloatArray(s.frames) { s.focus },
-        burst = s.mode != CaptureMode.FOCUS_STACK,
+        focus = FloatArray(s.frames) { s.focus },
+        burst = true,
         roi = g.captureRoi(streams.captureSize),
         highQuality = s.mode != CaptureMode.SUPER_RES,
         bin = bin,
@@ -540,10 +536,8 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         app: Application, s: UiState, g: Geometry, streams: MicroscopeCamera.Streams,
     ): Pair<MicroscopeCamera.CaptureSpec, List<YuvFrame>> {
         progress("Hold still", 0f)
-        val t0 = System.nanoTime()
         val threshold = SteadyGate.threshold(g.lens.pixelPitchUm, g.lens.focalMm, s.telemetry.exposureNs ?: 33_000_000L)
-        val steady = SteadyHold.await(app, threshold, STEADY_TIMEOUT_MS)
-        Log.i(TAG, "steady=$steady after ${(System.nanoTime() - t0) / 1_000_000} ms (threshold %.3f rad/s)".format(threshold))
+        SteadyHold.await(app, threshold, STEADY_TIMEOUT_MS)
         var bin = 1
         while (true) {
             val spec = specFor(s, g, streams, bin)
@@ -554,7 +548,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Throwable) {
                 if (!e.isOutOfMemory() || bin >= MAX_BIN) throw e
                 bin *= 2
-                Log.w(TAG, "out of memory while capturing; retrying at 1/$bin resolution")
             }
         }
     }
@@ -566,33 +559,17 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         val mode = s.mode
         var frames = captured
         var bin = spec.bin
-        val measure = mode == CaptureMode.FOCUS_STACK && g.lens.manualFocus && g.lens.focusIsMetric
         val rotation = g.lens.sensorOrientation
         while (true) {
             val scale = if (mode == CaptureMode.SUPER_RES) Pipeline.superResScale(frames[0].width * frames[0].height) else 1
             try {
                 progress(if (mode == CaptureMode.PHOTO) "Developing" else "Aligning ${frames.size} frames", 0.3f)
-                val t0 = System.nanoTime()
                 val input = frames
-                val (rgb, height) = withContext(Dispatchers.Default) {
-                    val onProgress = { p: Float ->
-                        val label = when {
-                            p < 0.3f -> "Aligning ${input.size} frames"
-                            mode == CaptureMode.FOCUS_STACK && measure && p >= 0.8f -> "Measuring height"
-                            mode == CaptureMode.FOCUS_STACK -> "Fusing focus stack"
-                            else -> "Merging burst"
-                        }
-                        progress(label, 0.3f + 0.6f * p)
-                    }
-                    if (mode == CaptureMode.FOCUS_STACK && input.size > 1) {
-                        val r = Pipeline.focusStack(input, if (measure) spec.focus else null, onProgress)
-                        r.image.rotated(rotation) to r.height?.rotated(rotation)
-                    } else {
-                        Pipeline.process(mode, input, sharpen = if (mode == CaptureMode.SUPER_RES) 0.5f else 0f, onProgress)
-                            .rotated(rotation) to null
-                    }
+                val rgb = withContext(Dispatchers.Default) {
+                    Pipeline.process(mode, input, sharpen = if (mode == CaptureMode.SUPER_RES) 0.5f else 0f) { p ->
+                        progress("Merging burst", 0.3f + 0.6f * p)
+                    }.rotated(rotation)
                 }
-                Log.i(TAG, "$mode: ${frames.size} x ${frames[0].width}x${frames[0].height} (bin $bin) -> ${rgb.width}x${rgb.height} in ${(System.nanoTime() - t0) / 1_000_000} ms")
                 progress("Saving", 0.95f)
                 val umPerOut = s.umPerSensorPixel?.let { it * g.lens.activeArray.width() / streams.captureSize.width * bin / scale }
                 val meta = CaptureMeta(
@@ -603,13 +580,12 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
                     exposureNs = s.telemetry.exposureNs,
                     umPerPixel = umPerOut,
                 )
-                store(app, rgb, height, meta, umPerOut, "focus variation")
+                store(app, rgb, null, meta, umPerOut, "burst")
                 if (bin > 1) note("Saved at 1/$bin resolution to fit in memory; zoom in for full detail")
                 return
             } catch (e: Throwable) {
                 if (!e.isOutOfMemory() || bin >= MAX_BIN || frames[0].width < 4 * MIN_BINNED_SIDE) throw e
                 bin *= 2
-                Log.w(TAG, "out of memory while processing; retrying the same frames at 1/$bin resolution")
                 frames = frames.map { it.binned(2) }
             }
         }
@@ -719,15 +695,10 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
                 lens.focalMm.toDouble(), pixelUm, distanceMm,
                 (streams.captureSize.width - 1) / 2.0 - spec.roi.left, (streams.captureSize.height - 1) / 2.0 - spec.roi.top,
             )
-            val t0 = System.nanoTime()
             val (rgb, result) = withContext(Dispatchers.Default) {
                 val r = PlaneParallax.estimate(frames, rotations, k, distanceMm) { progress("Measuring relief", 0.95f * it) }
                 frames[0].toRgb().rotated(lens.sensorOrientation) to r
             }
-            for ((i, v) in result.views.withIndex()) {
-                Log.i(TAG, "tilt view ${i + 1}: %.1f°, baseline %.3f, gyro mismatch %.2f°, %s".format(v.tiltDeg, v.baseline, v.gyroMismatchDeg, v.reason ?: "used"))
-            }
-            Log.i(TAG, "TILT: ${frames.size} x ${spec.roi.width()}x${spec.roi.height()}, ${result.height.validCount} heights in ${(System.nanoTime() - t0) / 1_000_000} ms")
             val used = result.views.count { it.used }
             if (used < 2) {
                 val why = result.views.mapNotNull { it.reason }.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key ?: "no usable views"
@@ -774,8 +745,7 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
             uri to thumb
         }
         state.update { it.copy(lastUri = uri, thumbnail = thumb) }
-        val extra = if (height != null && height.validCount > 0) " with its height map" else ""
-        note("Saved ${rgb.width} × ${rgb.height}$extra to Pictures/Microscope")
+        note("Saved ${rgb.width} × ${rgb.height} to Pictures/Microscope")
     }
 
     private fun saveHeight(
