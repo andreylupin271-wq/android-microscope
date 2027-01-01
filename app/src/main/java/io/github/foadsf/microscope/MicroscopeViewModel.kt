@@ -40,13 +40,11 @@ import io.github.foadsf.microscope.imaging.toRgb
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -60,8 +58,8 @@ import kotlin.math.max
 enum class TorchMode { OFF, AUTO, ON }
 
 enum class StackSpeed(val label: String, val hint: String) {
-    SLOW("ОБЫЧН", "Обычный стек (склейка на телефоне)"),
-    PC("ПК", "Стек + сохранение кадров для ПК"),
+    SLOW("ОБЫЧН", "Обычный (Точный фокус + шумодав)"),
+    PC("ПК", "Точный стек + Сохранение кадров для ПК"),
 }
 
 data class Processing(val label: String, val progress: Float)
@@ -470,60 +468,49 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         )
 
         var stacker: StreamingStacker? = null
-        val smallFrames = ArrayList<YuvFrame>(n)
-        val saveJobs = ArrayList<Job>(n)
-        val savePermits = Semaphore(3)
+        val lowResFrames = ArrayList<YuvFrame>(if (measureHeight) n else 0)
+        val saveJobs = ArrayList<Job>()
+        val ioSemaphore = Semaphore(2)
 
         progress("Capturing 0 / $n", 0f)
-        coroutineScope {
-            camera.captureStream(spec) { index, frame ->
-                withContext(Dispatchers.Default) {
-                    if (stacker == null) {
-                        stacker = StreamingStacker(frame.width, frame.height, n)
-                    }
-                    stacker!!.addFrame(frame)
-                    if (measureHeight) {
-                        smallFrames.add(frame.binned(4))
-                    }
-                }
-                if (saveSlices) {
-                    val bmp = withContext(Dispatchers.Default) {
-                        val rgbSlice = frame.toRgb().rotated(rotation)
-                        Bitmap.createBitmap(rgbSlice.argb, rgbSlice.width, rgbSlice.height, Bitmap.Config.ARGB_8888)
-                    }
-                    val job = launch(Dispatchers.IO) {
-                        savePermits.withPermit {
-                            saveBitmapSliceForPc(app, bmp, pcFolder, index)
-                        }
-                    }
-                    saveJobs.add(job)
-                }
-                progress("Capturing $index / $n", 0.85f * index / n)
-            }
-
-            if (saveJobs.isNotEmpty()) {
-                progress("Saving slices for PC", 0.88f)
-                saveJobs.awaitAll()
-            }
-        }
-
-        progress("Finalizing", 0.90f)
-        val rgb = withContext(Dispatchers.Default) {
-            stacker!!.finish().rotated(rotation)
-        }
-
-        val height = if (measureHeight && smallFrames.size == n) {
-            progress("Measuring height", 0.93f)
+        camera.captureStream(spec) { k, frame ->
             withContext(Dispatchers.Default) {
-                runCatching {
-                    val identityWarps = List(n) { Affine.IDENTITY }
-                    DepthFromFocus.estimate(smallFrames, identityWarps, plan) {}.rotated(rotation)
-                }.getOrNull()
+                if (stacker == null) {
+                    stacker = StreamingStacker(frame.width, frame.height, n)
+                }
+                stacker!!.addFrame(frame)
+                if (measureHeight) {
+                    lowResFrames.add(frame.binned(4))
+                }
             }
-        } else {
-            null
+            if (saveSlices) {
+                val frameForPc = frame
+                val job = viewModelScope.launch(Dispatchers.IO) {
+                    ioSemaphore.withPermit {
+                        saveSliceForPc(app, frameForPc, rotation, pcFolder, k)
+                    }
+                }
+                saveJobs.add(job)
+            }
+            progress("Capturing $k / $n", 0.85f * k / n)
         }
-        smallFrames.clear()
+
+        if (saveJobs.isNotEmpty()) {
+            progress("Saving slices...", 0.88f)
+            saveJobs.joinAll()
+        }
+
+        progress("Finalizing", 0.92f)
+        val (rgb, height) = withContext(Dispatchers.Default) {
+            val fused = stacker!!.finish().rotated(rotation)
+            val hMap = if (measureHeight && lowResFrames.size == n) {
+                val warps = List(n) { Affine.IDENTITY }
+                DepthFromFocus.estimate(lowResFrames, warps, plan) {}.rotated(rotation)
+            } else {
+                null
+            }
+            fused to hMap
+        }
 
         progress("Saving", 0.96f)
         val umPerOut = s.umPerSensorPixel?.let { it * g.lens.activeArray.width() / streams.captureSize.width }
@@ -541,27 +528,25 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun saveBitmapSliceForPc(app: Application, bmp: Bitmap, folder: String, index: Int) {
+    private fun saveSliceForPc(app: Application, frame: YuvFrame, rotation: Int, folder: String, index: Int) {
+        val rgb = frame.toRgb().rotated(rotation)
+        val bmp = Bitmap.createBitmap(rgb.argb, rgb.width, rgb.height, Bitmap.Config.ARGB_8888)
+        val name = "slice_%03d.jpg".format(Locale.US, index)
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, name)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/" + folder)
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val resolver = app.contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
         try {
-            val name = "slice_%03d.jpg".format(Locale.US, index)
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, name)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/" + folder)
-                put(MediaStore.Images.Media.IS_PENDING, 1)
+            resolver.openOutputStream(uri)?.use { out ->
+                bmp.compress(Bitmap.CompressFormat.JPEG, 98, out)
             }
-            val resolver = app.contentResolver
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
-            try {
-                resolver.openOutputStream(uri)?.use { out ->
-                    bmp.compress(Bitmap.CompressFormat.JPEG, 98, out)
-                }
-                values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-            } catch (e: Exception) {
-                resolver.delete(uri, null, null)
-            }
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
         } finally {
             bmp.recycle()
         }
@@ -788,7 +773,7 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
             uri to thumb
         }
         state.update { it.copy(lastUri = uri, thumbnail = thumb) }
-        val extra = if (height != null && height.validCount > 0) " + height map" else ""
+        val extra = if (height != null && height.validCount > 0) " with its height map" else ""
         note("Saved ${rgb.width} × ${rgb.height}$extra to Pictures/Microscope")
     }
 
