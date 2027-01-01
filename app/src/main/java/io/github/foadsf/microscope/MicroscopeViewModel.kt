@@ -17,11 +17,9 @@ import io.github.foadsf.microscope.camera.Lens
 import io.github.foadsf.microscope.camera.LensCatalog
 import io.github.foadsf.microscope.camera.MicroscopeCamera
 import io.github.foadsf.microscope.gl.Filter
-import io.github.foadsf.microscope.imaging.Affine
 import io.github.foadsf.microscope.imaging.AreaParameters
 import io.github.foadsf.microscope.imaging.Calibration
 import io.github.foadsf.microscope.imaging.CaptureMode
-import io.github.foadsf.microscope.imaging.DepthFromFocus
 import io.github.foadsf.microscope.imaging.Gsf
 import io.github.foadsf.microscope.imaging.HeightMap
 import io.github.foadsf.microscope.imaging.Intrinsics
@@ -58,8 +56,8 @@ import kotlin.math.max
 enum class TorchMode { OFF, AUTO, ON }
 
 enum class StackSpeed(val label: String, val hint: String) {
-    SLOW("ОБЫЧН", "Обычный (Точный фокус + шумодав)"),
-    PC("ПК", "Точный стек + Сохранение кадров для ПК"),
+    SLOW("ОБЫЧН", "Обычный стек (склейка на телефоне)"),
+    PC("ПК", "Стек + сохранение всех кадров для ПК"),
 }
 
 data class Processing(val label: String, val progress: Float)
@@ -456,7 +454,6 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         val rotation = g.lens.sensorOrientation
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val pcFolder = "Microscope_PC_$stamp"
-        val measureHeight = g.lens.manualFocus && g.lens.focusIsMetric && n >= 3
 
         val spec = MicroscopeCamera.CaptureSpec(
             focus = plan,
@@ -468,9 +465,8 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         )
 
         var stacker: StreamingStacker? = null
-        val lowResFrames = ArrayList<YuvFrame>(if (measureHeight) n else 0)
         val saveJobs = ArrayList<Job>()
-        val ioSemaphore = Semaphore(2)
+        val saveLimiter = Semaphore(2)
 
         progress("Capturing 0 / $n", 0f)
         camera.captureStream(spec) { k, frame ->
@@ -479,40 +475,30 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
                     stacker = StreamingStacker(frame.width, frame.height, n)
                 }
                 stacker!!.addFrame(frame)
-                if (measureHeight) {
-                    lowResFrames.add(frame.binned(4))
-                }
             }
             if (saveSlices) {
-                val frameForPc = frame
                 val job = viewModelScope.launch(Dispatchers.IO) {
-                    ioSemaphore.withPermit {
-                        saveSliceForPc(app, frameForPc, rotation, pcFolder, k)
+                    saveLimiter.withPermit {
+                        saveSliceForPc(app, frame, rotation, pcFolder, k)
                     }
                 }
-                saveJobs.add(job)
+                synchronized(saveJobs) { saveJobs.add(job) }
             }
-            progress("Capturing $k / $n", 0.85f * k / n)
+            progress("Capturing $k / $n", 0.9f * k / n)
         }
 
-        if (saveJobs.isNotEmpty()) {
-            progress("Saving slices...", 0.88f)
-            saveJobs.joinAll()
+        if (saveSlices) {
+            progress("Saving PC slices", 0.91f)
+            val pending = synchronized(saveJobs) { saveJobs.toList() }
+            pending.joinAll()
         }
 
-        progress("Finalizing", 0.92f)
-        val (rgb, height) = withContext(Dispatchers.Default) {
-            val fused = stacker!!.finish().rotated(rotation)
-            val hMap = if (measureHeight && lowResFrames.size == n) {
-                val warps = List(n) { Affine.IDENTITY }
-                DepthFromFocus.estimate(lowResFrames, warps, plan) {}.rotated(rotation)
-            } else {
-                null
-            }
-            fused to hMap
+        progress("Finalizing", 0.94f)
+        val rgb = withContext(Dispatchers.Default) {
+            stacker!!.finish().rotated(rotation)
         }
 
-        progress("Saving", 0.96f)
+        progress("Saving", 0.97f)
         val umPerOut = s.umPerSensorPixel?.let { it * g.lens.activeArray.width() / streams.captureSize.width }
         val meta = CaptureMeta(
             description = describe(CaptureMode.FOCUS_STACK, n, umPerOut, s.scale?.calibrated == true, s),
@@ -522,7 +508,7 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
             exposureNs = s.telemetry.exposureNs,
             umPerPixel = umPerOut,
         )
-        store(app, rgb, height, meta, umPerOut, "focus variation")
+        store(app, rgb, null, meta, umPerOut, "streaming focus stack")
         if (saveSlices) {
             note("Saved $n slices to Pictures/$pcFolder")
         }
@@ -773,8 +759,7 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
             uri to thumb
         }
         state.update { it.copy(lastUri = uri, thumbnail = thumb) }
-        val extra = if (height != null && height.validCount > 0) " with its height map" else ""
-        note("Saved ${rgb.width} × ${rgb.height}$extra to Pictures/Microscope")
+        note("Saved ${rgb.width} × ${rgb.height} to Pictures/Microscope")
     }
 
     private fun saveHeight(
