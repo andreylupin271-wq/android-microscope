@@ -452,63 +452,71 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val pcFolder = "Microscope_PC_$stamp"
 
-        val roiPixels = roi.width() * roi.height()
-        val bin = if (!saveSlices && roiPixels > 6_000_000) 2 else 1
+        var bin = 1
+        while (true) {
+            val spec = MicroscopeCamera.CaptureSpec(
+                focus = plan,
+                burst = false,
+                roi = roi,
+                highQuality = true,
+                bin = bin,
+                fastSweep = false,
+            )
 
-        val spec = MicroscopeCamera.CaptureSpec(
-            focus = plan,
-            burst = false,
-            roi = roi,
-            highQuality = true,
-            bin = bin,
-            fastSweep = false,
-        )
+            var stacker: StreamingStacker? = null
+            var previewRgb: RgbImage? = null
+            var savedCount = 0
 
-        var stacker: StreamingStacker? = null
-        var previewRgb: RgbImage? = null
-        var savedCount = 0
-
-        progress("Capturing 0 / $n", 0f)
-        camera.captureStream(spec) { k, frame ->
-            if (saveSlices) {
-                withContext(Dispatchers.IO) {
-                    saveSliceSynchronously(app, frame, rotation, pcFolder, k)
-                }
-                savedCount++
-                if (k == n / 2 || previewRgb == null) {
-                    previewRgb = withContext(Dispatchers.Default) { frame.toRgb().rotated(rotation) }
-                }
-            } else {
-                withContext(Dispatchers.Default) {
-                    if (stacker == null) {
-                        stacker = StreamingStacker(frame.width, frame.height, n)
+            try {
+                progress("Capturing 0 / $n", 0f)
+                camera.captureStream(spec) { k, frame ->
+                    if (saveSlices) {
+                        withContext(Dispatchers.IO) {
+                            saveSliceSynchronously(app, frame, rotation, pcFolder, k)
+                        }
+                        savedCount++
+                        if (k == n / 2 || previewRgb == null) {
+                            previewRgb = withContext(Dispatchers.Default) { frame.toRgb().rotated(rotation) }
+                        }
+                    } else {
+                        withContext(Dispatchers.Default) {
+                            if (stacker == null) {
+                                stacker = StreamingStacker(frame.width, frame.height, n)
+                            }
+                            stacker!!.addFrame(frame)
+                        }
                     }
-                    stacker!!.addFrame(frame)
+                    progress("Capturing $k / $n", 0.9f * k / n)
                 }
-            }
-            progress("Capturing $k / $n", 0.9f * k / n)
-        }
 
-        progress("Saving", 0.95f)
-        val umPerOut = s.umPerSensorPixel?.let { it * g.lens.activeArray.width() / streams.captureSize.width * bin }
-        val meta = CaptureMeta(
-            description = describe(CaptureMode.FOCUS_STACK, n, umPerOut, s.scale?.calibrated == true, s),
-            focalMm = g.lens.focalMm,
-            fNumber = s.telemetry.aperture ?: s.aperture,
-            iso = s.telemetry.iso,
-            exposureNs = s.telemetry.exposureNs,
-            umPerPixel = umPerOut,
-        )
+                progress("Saving", 0.95f)
+                val umPerOut = s.umPerSensorPixel?.let { it * g.lens.activeArray.width() / streams.captureSize.width * bin }
+                val meta = CaptureMeta(
+                    description = describe(CaptureMode.FOCUS_STACK, n, umPerOut, s.scale?.calibrated == true, s),
+                    focalMm = g.lens.focalMm,
+                    fNumber = s.telemetry.aperture ?: s.aperture,
+                    iso = s.telemetry.iso,
+                    exposureNs = s.telemetry.exposureNs,
+                    umPerPixel = umPerOut,
+                )
 
-        if (saveSlices) {
-            previewRgb?.let { store(app, it, null, meta, umPerOut, "PC slices") }
-            note("Saved $savedCount / $n slices to Pictures/$pcFolder")
-        } else {
-            val rgb = withContext(Dispatchers.Default) {
-                stacker!!.finish().rotated(rotation)
+                if (saveSlices) {
+                    previewRgb?.let { store(app, it, null, meta, umPerOut, "PC slices") }
+                    note("Saved $savedCount / $n slices to Pictures/$pcFolder")
+                } else {
+                    val rgb = withContext(Dispatchers.Default) {
+                        stacker!!.finish().rotated(rotation)
+                    }
+                    store(app, rgb, null, meta, umPerOut, "streaming focus stack")
+                    if (bin > 1) note("Saved at 1/$bin resolution to fit in memory; zoom in for 12MP")
+                }
+                return
+            } catch (e: Throwable) {
+                if (!e.isOutOfMemory() || bin >= MAX_BIN || saveSlices) throw e
+                stacker = null
+                System.gc()
+                bin *= 2
             }
-            store(app, rgb, null, meta, umPerOut, "streaming focus stack")
-            if (bin > 1) note("Saved at 1/$bin resolution to fit in memory; zoom in for 12MP")
         }
     }
 
