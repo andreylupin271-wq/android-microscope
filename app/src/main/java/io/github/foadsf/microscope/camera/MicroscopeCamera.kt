@@ -197,6 +197,9 @@ class MicroscopeCamera(context: Context) {
         out
     }
 
+    /**
+     * Streaming capture with bounded 2-frame channel so memory never piles up on 12MP frames.
+     */
     suspend fun captureStream(spec: CaptureSpec, onEachFrame: suspend (Int, YuvFrame) -> Unit) = withContext(dispatcher) {
         val s = session ?: error("Camera not ready")
         val ir = reader ?: error("Camera not ready")
@@ -248,7 +251,7 @@ class MicroscopeCamera(context: Context) {
                     val target = d.coerceIn(0f, l.minFocusDiopters)
                     withTimeoutOrNull(1500) {
                         results.first {
-                            val asked = it.request.get(CaptureResult.LENS_FOCUS_DISTANCE)
+                            val asked = it.request.get(CaptureRequest.LENS_FOCUS_DISTANCE)
                             val st = value(it, CaptureResult.LENS_STATE)
                             val at = value(it, CaptureResult.LENS_FOCUS_DISTANCE) ?: d
                             asked != null && abs(asked - target) < 1e-4f &&
