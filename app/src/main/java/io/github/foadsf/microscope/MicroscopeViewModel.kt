@@ -1,10 +1,13 @@
 package io.github.foadsf.microscope
 
 import android.app.Application
+import android.content.ContentValues
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraManager
 import android.net.Uri
+import android.os.Environment
+import android.provider.MediaStore
 import android.util.Log
 import androidx.core.content.edit
 import androidx.core.graphics.scale
@@ -41,6 +44,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlin.math.log2
 import kotlin.math.max
@@ -87,7 +92,7 @@ data class UiState(
     val peaking: Boolean = true,
     val mode: CaptureMode = CaptureMode.SUPER_RES,
     val burstFrames: Int = 8,
-    val stackFrames: Int = 60,
+    val stackFrames: Int = 40,
     val tiltViews: Int = 6,
     val tilt: TiltState? = null,
     val processing: Processing? = null,
@@ -338,7 +343,19 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         pushControls()
     }
 
-    fun cycleFilter() = state.update { it.copy(filter = Filter.entries[(it.filter.ordinal + 1) % Filter.entries.size]) }
+    fun cycleFilter() {
+        state.update {
+            val next = Filter.entries[(it.filter.ordinal + 1) % Filter.entries.size]
+            it.copy(filter = next)
+        }
+        val f = state.value.filter
+        val msg = when (f) {
+            Filter.COLOUR -> "Режим: Медленный (Шумодав ВКЛ)"
+            Filter.MONO -> "Режим: Быстрый (Без шумодава)"
+            else -> "Режим: Турбо + Сохранение кадров для ПК"
+        }
+        note(msg)
+    }
 
     fun togglePeaking() = state.update { it.copy(peaking = !it.peaking) }
 
@@ -364,7 +381,11 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         val n = s.stackFrames
         if (n >= 30 && l.focusIsMetric && s.focus > 0.2f) {
             val startM = 1.0f / s.focus
-            val depthM = if (n >= 120) 0.012f else 0.010f
+            val depthM = when {
+                n == 40 -> 0.006f   // 6 mm quick sweep for ants
+                n >= 120 -> 0.012f  // 12 mm deep sweep
+                else -> 0.010f      // 10 mm deep sweep
+            }
             val endM = startM + depthM
             val endDiopters = (1.0f / endM).coerceIn(0f, l.minFocusDiopters)
             return FloatArray(n) { i ->
@@ -415,16 +436,18 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /**
-     * Streaming focus stack: fuses every frame into Laplacian accumulators right after capture
-     * and discards the raw frame buffer so 60-120 full-res frames fit in memory without 1/2 binning.
-     */
     private suspend fun captureStreamingStack(
         app: Application, s: UiState, g: Geometry, streams: MicroscopeCamera.Streams
     ) {
-        progress("Hold still", 0f)
-        val threshold = SteadyGate.threshold(g.lens.pixelPitchUm, g.lens.focalMm, s.telemetry.exposureNs ?: 33_000_000L)
-        SteadyHold.await(app, threshold, STEADY_TIMEOUT_MS)
+        val isSlowDenoise = s.filter == Filter.COLOUR
+        val saveSlicesForPc = s.filter != Filter.COLOUR && s.filter != Filter.MONO
+        val batchFolder = "Microscope_PC_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+        if (isSlowDenoise) {
+            progress("Hold still", 0f)
+            val threshold = SteadyGate.threshold(g.lens.pixelPitchUm, g.lens.focalMm, s.telemetry.exposureNs ?: 33_000_000L)
+            SteadyHold.await(app, threshold, STEADY_TIMEOUT_MS)
+        }
 
         var bin = 1
         while (true) {
@@ -434,8 +457,11 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
             val roiH = spec.roi.height() / bin
             try {
                 val stacker = StreamingStacker(roiW, roiH, n)
-                progress("Capturing & fusing", 0f)
+                progress(if (isSlowDenoise) "Capturing (HQ Denoise)" else "Fast Ant Sweep", 0f)
                 camera.captureStream(spec) { k, frame ->
+                    if (saveSlicesForPc) {
+                        saveSliceToGallery(app, frame, batchFolder, k, g.lens.sensorOrientation)
+                    }
                     stacker.addFrame(frame)
                     progress("Slice $k / $n", 0.85f * k / n)
                 }
@@ -455,7 +481,11 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
                     umPerPixel = umPerOut,
                 )
                 store(app, rgb, null, meta, umPerOut, "streaming focus stack")
-                if (bin > 1) note("Saved at 1/$bin resolution to fit in memory; zoom in for full detail")
+                if (saveSlicesForPc) {
+                    note("Saved $n raw slices to Pictures/$batchFolder for PC")
+                } else if (bin > 1) {
+                    note("Saved at 1/$bin resolution to fit in memory; zoom in for full detail")
+                }
                 return
             } catch (e: Throwable) {
                 if (!e.isOutOfMemory() || bin >= MAX_BIN) throw e
@@ -465,13 +495,43 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun specFor(s: UiState, g: Geometry, streams: MicroscopeCamera.Streams, bin: Int) = MicroscopeCamera.CaptureSpec(
-        focus = if (s.mode == CaptureMode.FOCUS_STACK) stackPlan(s) else FloatArray(s.frames) { s.focus },
-        burst = s.mode != CaptureMode.FOCUS_STACK,
-        roi = g.captureRoi(streams.captureSize),
-        highQuality = s.mode != CaptureMode.SUPER_RES,
-        bin = bin,
-    )
+    private fun saveSliceToGallery(app: Application, frame: YuvFrame, folderName: String, index: Int, rotation: Int) {
+        try {
+            val rgb = frame.toRgb().rotated(rotation)
+            val bmp = Bitmap.createBitmap(rgb.argb, rgb.width, rgb.height, Bitmap.Config.ARGB_8888)
+            val fileName = String.format(Locale.US, "slice_%03d.jpg", index)
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/" + folderName)
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val resolver = app.contentResolver
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
+            resolver.openOutputStream(uri)?.use { out ->
+                bmp.compress(Bitmap.CompressFormat.JPEG, 98, out)
+            }
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            bmp.recycle()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to save slice $index", e)
+        }
+    }
+
+    private fun specFor(s: UiState, g: Geometry, streams: MicroscopeCamera.Streams, bin: Int): MicroscopeCamera.CaptureSpec {
+        val isSlowDenoise = s.filter == Filter.COLOUR
+        val isStack = s.mode == CaptureMode.FOCUS_STACK
+        return MicroscopeCamera.CaptureSpec(
+            focus = if (isStack) stackPlan(s) else FloatArray(s.frames) { s.focus },
+            burst = !isStack,
+            roi = g.captureRoi(streams.captureSize),
+            highQuality = if (isStack) isSlowDenoise else s.mode != CaptureMode.SUPER_RES,
+            bin = bin,
+            fastSweep = isStack && !isSlowDenoise,
+        )
+    }
 
     private suspend fun acquire(
         app: Application, s: UiState, g: Geometry, streams: MicroscopeCamera.Streams,
@@ -828,7 +888,7 @@ class MicroscopeViewModel(app: Application) : AndroidViewModel(app) {
         private const val STEADY_TIMEOUT_MS = 1500L
         private const val MIN_CALIBRATION_PX = 50f
         val BURST_OPTIONS = intArrayOf(4, 8, 12)
-        val STACK_OPTIONS = intArrayOf(9, 15, 30, 60, 100, 120)
+        val STACK_OPTIONS = intArrayOf(15, 40, 60, 100, 120)
         val TILT_OPTIONS = intArrayOf(4, 6, 8)
         const val TILT_MIN_DEG = 3.0
         const val TILT_MAX_DEG = 8.0
