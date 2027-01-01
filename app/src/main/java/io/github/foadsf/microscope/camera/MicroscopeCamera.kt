@@ -24,6 +24,7 @@ import android.util.Log
 import android.util.Size
 import android.view.Surface
 import io.github.foadsf.microscope.imaging.YuvFrame
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.android.asCoroutineDispatcher
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
@@ -41,22 +42,13 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
 
-/**
- * Camera2 controller for microscopy: a preview stream into the GL renderer's SurfaceTexture plus a
- * full-resolution `YUV_420_888` stream for computational captures, manual focus in diopters,
- * aperture, torch, ISP crop for zoom, tap-to-focus, AE/AWB-locked bursts and settled focus
- * brackets. All Camera2 state lives on one handler thread; public suspend functions hop onto it.
- */
 class MicroscopeCamera(context: Context) {
     data class Controls(
         val focusDiopters: Float,
         val aperture: Float?,
         val torch: Boolean,
-        /** Torch brightness, 1..Lens.torchStrengthMax; used only where the device supports it. */
         val torchLevel: Int,
-        /** Exposure compensation in Lens.evStep units, within Lens.evRange. */
         val ev: Int,
-        /** SCALER_CROP_REGION for the preview (active-array coordinates), null for the full sensor. */
         val crop: Rect?,
     )
 
@@ -69,10 +61,6 @@ class MicroscopeCamera(context: Context) {
 
     data class Streams(val lens: Lens, val previewSize: Size, val captureSize: Size)
 
-    /**
-     * One computational capture: a focus distance per frame, the crop to keep, and [bin], the
-     * block size each frame is averaged down by when the full resolution would not fit in memory.
-     */
     class CaptureSpec(val focus: FloatArray, val burst: Boolean, val roi: Rect, val highQuality: Boolean, val bin: Int = 1)
 
     private val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -90,7 +78,6 @@ class MicroscopeCamera(context: Context) {
     private var lens: Lens? = null
     private var controls: Controls? = null
     private var exposureLocked = false
-    /** Exposure and white balance stay locked between captures too (a tilt series). */
     private var exposureHeld = false
 
     private val telemetryState = MutableStateFlow(Telemetry())
@@ -111,7 +98,6 @@ class MicroscopeCamera(context: Context) {
         }
     }
 
-    /** Prefer the streaming physical camera's own metadata when the HAL provides it. */
     private fun <T> value(result: TotalCaptureResult, key: CaptureResult.Key<T>): T? {
         val pid = lens?.physicalId
         val physical = when {
@@ -129,8 +115,6 @@ class MicroscopeCamera(context: Context) {
         this@MicroscopeCamera.lens = lens
         val previews = LensCatalog.matchingAspect(lens.previewSizes, lens.activeArray)
         val preview = previews.firstOrNull { it.width <= 1920 && it.height <= 1440 } ?: previews.last()
-        // The largest YUV size is not guaranteed alongside a preview stream on every hardware
-        // level, so walk down until the HAL accepts the pair.
         for (yuv in LensCatalog.captureCandidates(lens)) {
             texture.setDefaultBufferSize(preview.width, preview.height)
             val surface = Surface(texture)
@@ -162,10 +146,6 @@ class MicroscopeCamera(context: Context) {
         }
     }
 
-    /**
-     * One-shot autofocus on [region] (active-array coordinates). Returns the focus distance it
-     * settled on, so the caller can continue in manual focus from there, or null if unavailable.
-     */
     suspend fun autofocus(region: Rect?): Float? = withContext(dispatcher) {
         val l = lens ?: return@withContext null
         val s = session ?: return@withContext null
@@ -199,12 +179,24 @@ class MicroscopeCamera(context: Context) {
         }
     }
 
-    /** Captures [spec] and returns the cropped frames. Exposure and white balance stay locked. */
     suspend fun capture(spec: CaptureSpec, onFrame: (Int) -> Unit): List<YuvFrame> = withContext(dispatcher) {
+        val out = ArrayList<YuvFrame>(spec.focus.size)
+        captureStream(spec) { _, frame ->
+            out.add(frame)
+            onFrame(out.size)
+        }
+        out
+    }
+
+    /**
+     * Streaming capture: passes each frame directly to [onEachFrame] on a worker thread and drops
+     * it immediately so memory stays constant regardless of stack length.
+     */
+    suspend fun captureStream(spec: CaptureSpec, onEachFrame: suspend (Int, YuvFrame) -> Unit) = withContext(dispatcher) {
         val s = session ?: error("Camera not ready")
         val ir = reader ?: error("Camera not ready")
         val l = lens ?: error("Camera not ready")
-        val frames = Channel<YuvFrame>(Channel.UNLIMITED)
+        val frames = Channel<YuvFrame>(2)
         while (true) ir.acquireNextImage()?.close() ?: break
         ir.setOnImageAvailableListener({ r ->
             val img = r.acquireNextImage() ?: return@setOnImageAvailableListener
@@ -220,9 +212,6 @@ class MicroscopeCamera(context: Context) {
             val alreadyHeld = exposureHeld
             exposureLocked = true
             startPreview(spec.focus.first())
-            // Wait for a frame made under the lock. Only results of requests that carry it count:
-            // frames still in flight from before were exposed unlocked. The spec says LOCKED, but
-            // some HALs keep reporting CONVERGED once locked, so that is accepted too.
             if (!alreadyHeld) {
                 withTimeoutOrNull(800) {
                     results.first {
@@ -232,22 +221,18 @@ class MicroscopeCamera(context: Context) {
                     }
                 }
             }
-            val out = ArrayList<YuvFrame>(spec.focus.size)
             if (spec.burst) {
                 s.captureBurst(spec.focus.map { still(it, spec, ir.surface) }, resultCallback, handler)
-                repeat(spec.focus.size) {
-                    out.add(withTimeout(FRAME_TIMEOUT_MS) { frames.receive() })
-                    onFrame(out.size)
+                repeat(spec.focus.size) { index ->
+                    val frame = withTimeout(FRAME_TIMEOUT_MS) { frames.receive() }
+                    withContext(Dispatchers.Default) { onEachFrame(index + 1, frame) }
                 }
             } else {
-                for (d in spec.focus) {
-                    // Move the lens with the preview stream, wait for it to stop, then expose.
+                for ((index, d) in spec.focus.withIndex()) {
                     startPreview(d)
                     val target = d.coerceIn(0f, l.minFocusDiopters)
                     withTimeoutOrNull(1500) {
                         results.first {
-                            // Frames still in flight were requested at the previous slice's focus;
-                            // only a result of the new request can say the lens has arrived.
                             val asked = it.request.get(CaptureRequest.LENS_FOCUS_DISTANCE)
                             val st = value(it, CaptureResult.LENS_STATE)
                             val at = value(it, CaptureResult.LENS_FOCUS_DISTANCE) ?: d
@@ -256,11 +241,10 @@ class MicroscopeCamera(context: Context) {
                         }
                     }
                     s.capture(still(d, spec, ir.surface), resultCallback, handler)
-                    out.add(withTimeout(FRAME_TIMEOUT_MS) { frames.receive() })
-                    onFrame(out.size)
+                    val frame = withTimeout(FRAME_TIMEOUT_MS) { frames.receive() }
+                    withContext(Dispatchers.Default) { onEachFrame(index + 1, frame) }
                 }
             }
-            out
         } finally {
             ir.setOnImageAvailableListener(null, null)
             frames.close()
@@ -269,10 +253,6 @@ class MicroscopeCamera(context: Context) {
         }
     }
 
-    /**
-     * Locks (or releases) exposure and white balance across captures, so a series of separate
-     * captures, such as the views of a tilt series, share one exposure.
-     */
     fun holdExposure(hold: Boolean) {
         handler.post {
             exposureHeld = hold
@@ -283,7 +263,6 @@ class MicroscopeCamera(context: Context) {
 
     suspend fun close() = withContext(dispatcher) { closeInternal() }
 
-    /** Final shutdown; the instance is unusable afterwards. */
     fun release() {
         handler.post {
             closeInternal()
@@ -299,8 +278,6 @@ class MicroscopeCamera(context: Context) {
             addTarget(target)
             applyControls(this, c, focus)
             put(CaptureRequest.SCALER_CROP_REGION, Rect(0, 0, l.activeArray.width(), l.activeArray.height()))
-            // A merge averages noise itself and sharpens once at the end, so per-frame denoising
-            // and sharpening are kept minimal for bursts; a focus bracket keeps the ISP's best.
             if (spec.highQuality) {
                 pick(l.noiseModes, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)?.let { put(CaptureRequest.NOISE_REDUCTION_MODE, it) }
                 pick(l.edgeModes, CameraMetadata.EDGE_MODE_HIGH_QUALITY)?.let { put(CaptureRequest.EDGE_MODE, it) }
@@ -357,13 +334,12 @@ class MicroscopeCamera(context: Context) {
         return if (pid != null) dev.createCaptureRequest(template, setOf(pid)) else dev.createCaptureRequest(template)
     }
 
-    /** Sets a key on the logical request and, when streaming a physical sub-camera, on that too. */
     private fun <T> CaptureRequest.Builder.put(key: CaptureRequest.Key<T>, value: T) {
         set(key, value)
         lens?.physicalId?.let { pid -> runCatching { setPhysicalCameraKey(key, value, pid) } }
     }
 
-    @SuppressLint("MissingPermission") // The UI only opens the camera after CAMERA is granted.
+    @SuppressLint("MissingPermission")
     private suspend fun openDevice(id: String): CameraDevice = suspendCancellableCoroutine { cont ->
         try {
             manager.openCamera(id, object : CameraDevice.StateCallback() {
@@ -406,8 +382,6 @@ class MicroscopeCamera(context: Context) {
                 val supported = try {
                     dev.isSessionConfigurationSupported(config)
                 } catch (e: Exception) {
-                    // Older and custom-ROM HALs may not implement the query (or fail at it);
-                    // creating the session is the real test.
                     Log.i(TAG, "isSessionConfigurationSupported unavailable: ${e.message}")
                     true
                 }
