@@ -87,6 +87,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.foadsf.microscope.MicroscopeViewModel
+import io.github.foadsf.microscope.StackSpeed
 import io.github.foadsf.microscope.TiltState
 import io.github.foadsf.microscope.TorchMode
 import io.github.foadsf.microscope.UiState
@@ -109,8 +110,6 @@ fun MicroscopeScreen(vm: MicroscopeViewModel, onRequestPermission: () -> Unit) {
             !s.hasPermission -> PermissionPrompt(onRequestPermission)
             else -> Column(Modifier.fillMaxSize()) {
                 if (s.showInfo) InfoDialog(vm)
-                // The live view keeps the sensor's exact aspect ratio (so what is seen is what is
-                // captured) and takes whatever height the controls leave.
                 Box(Modifier.weight(1f).fillMaxWidth().background(Color.Black), contentAlignment = Alignment.Center) {
                     Viewfinder(s, vm)
                 }
@@ -208,7 +207,6 @@ private fun CameraSurface(s: UiState, vm: MicroscopeViewModel) {
     }
 }
 
-/** Centre mark and an approximate scale bar. */
 @Composable
 private fun Overlay(s: UiState) {
     val measurer = rememberTextMeasurer()
@@ -231,7 +229,6 @@ private fun Overlay(s: UiState) {
             val y0 = size.height - 14.dp.toPx() - pad
             val tick = 5.dp.toPx()
             val stroke = 2.dp.toPx()
-            // A dark backing so the bar reads on bright and dark specimens alike.
             drawRoundRect(
                 Palette.Scrim,
                 topLeft = Offset(x0 - pad, y0 - tick - 6.dp.toPx() - label.size.height - pad / 2),
@@ -372,7 +369,6 @@ private fun FocusControl(s: UiState, vm: MicroscopeViewModel, enabled: Boolean) 
         },
         value = value,
     ) {
-        // Left is far, right is near: the microscope end of the range is under the thumb.
         Slider(
             value = s.focus.coerceIn(0f, max(max, 0.01f)),
             onValueChange = vm::setFocus,
@@ -393,7 +389,6 @@ private fun ZoomControl(s: UiState, vm: MicroscopeViewModel, enabled: Boolean) {
         value = "%.1f×".format(s.zoom),
         valueColor = if (digital) Palette.Warn else Palette.Text,
     ) {
-        // Logarithmic: equal slider travel per doubling.
         Slider(
             value = (ln(s.zoom) / ln(maxZ)).coerceIn(0f, 1f),
             onValueChange = { vm.setZoom(maxZ.pow(it)) },
@@ -478,14 +473,8 @@ private fun tiltCaption(t: TiltState): String = when {
     )
 }
 
-/**
- * The tilt guide: the ring of tilts to visit (one sector per view, filled once captured) and a dot
- * for the phone's current tilt, both turned like the live view.
- */
 @Composable
 private fun TiltOverlay(t: TiltState, sensorOrientation: Int) {
-    // A tick each time a view is taken (the reference and every sector), so the user can keep
-    // their eyes on the specimen instead of the status text.
     val haptics = LocalHapticFeedback.current
     val taken = t.filled.count { it } + if (t.referenceTaken) 1 else 0
     LaunchedEffect(taken) {
@@ -522,7 +511,6 @@ private fun TiltOverlay(t: TiltState, sensorOrientation: Int) {
 private fun ShutterRow(s: UiState, vm: MicroscopeViewModel) {
     val context = LocalContext.current
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-        // Last capture
         Box(
             Modifier.size(52.dp).clip(CircleShape).background(Palette.SurfaceHigh).border(1.dp, Palette.Outline, CircleShape)
                 .clickable(enabled = s.lastUri != null) {
@@ -537,7 +525,6 @@ private fun ShutterRow(s: UiState, vm: MicroscopeViewModel) {
             }
         }
         Shutter(s, vm)
-        // Lens
         val lens = s.lens
         Box(
             Modifier.size(52.dp).clip(CircleShape).background(Palette.SurfaceHigh).border(1.dp, Palette.Outline, CircleShape)
@@ -575,7 +562,6 @@ private fun Shutter(s: UiState, vm: MicroscopeViewModel) {
             }
             val inner = size.minDimension / 2 - 8.dp.toPx()
             if (s.tilt != null) {
-                // A tilt series is running: the shutter ends it.
                 val half = inner * 0.55f
                 drawRoundRect(
                     Palette.Accent, topLeft = Offset(size.width / 2 - half, size.height / 2 - half), size = Size(2 * half, 2 * half),
@@ -600,7 +586,6 @@ private fun sliderColors() = SliderDefaults.colors(
     disabledThumbColor = Palette.Outline,
     disabledActiveTrackColor = Palette.Outline,
     disabledInactiveTrackColor = Palette.SurfaceHigh,
-    // Stepped sliders show their value as text; tick dots only add clutter.
     activeTickColor = Color.Transparent,
     inactiveTickColor = Color.Transparent,
     disabledActiveTickColor = Color.Transparent,
@@ -668,7 +653,6 @@ private fun DrawScope.drawPeaking(c: Color) {
     drawCircle(c, w * 0.12f, Offset(w / 2, h / 2))
 }
 
-/** Torch brightness, shown only while the torch is on and the device can dim it in a session. */
 @Composable
 private fun BoxScope.TorchLevel(s: UiState, vm: MicroscopeViewModel) {
     val lens = s.lens ?: return
@@ -689,7 +673,6 @@ private fun BoxScope.TorchLevel(s: UiState, vm: MicroscopeViewModel) {
     }
 }
 
-/** Everything the app detected about the phone and its lenses, with a copy button for bug reports. */
 @Composable
 private fun InfoDialog(vm: MicroscopeViewModel) {
     val context = LocalContext.current
@@ -722,11 +705,21 @@ private fun InfoDialog(vm: MicroscopeViewModel) {
     }
 }
 
-/** Tools that act on the image: exposure and the measuring line. */
+/** Tools that act on the image: speed mode, exposure and the measuring line. */
 @Composable
 private fun ToolButtons(s: UiState, vm: MicroscopeViewModel, modifier: Modifier) {
     val lens = s.lens ?: return
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        if (s.mode == CaptureMode.FOCUS_STACK) {
+            Chip(
+                text = s.stackSpeed.label,
+                active = s.stackSpeed != StackSpeed.SLOW,
+                description = "Stack speed mode",
+                enabled = !s.locked,
+                onClick = vm::cycleStackSpeed,
+            )
+            Spacer(Modifier.width(8.dp))
+        }
         if (lens.evRange.first < lens.evRange.last) {
             val label = if (s.ev == 0) "EV" else "EV " + signed(s.ev * lens.evStep)
             Chip(label, active = s.showExposure, description = "Exposure compensation", onClick = vm::toggleExposure)
@@ -738,7 +731,6 @@ private fun ToolButtons(s: UiState, vm: MicroscopeViewModel, modifier: Modifier)
 
 private fun signed(v: Float) = (if (v > 0f) "+" else if (v < 0f) "−" else "±") + "%.1f".format(kotlin.math.abs(v))
 
-/** Exposure compensation, with clipped highlights striped in the live view while it is open. */
 @Composable
 private fun BoxScope.ExposurePanel(s: UiState, vm: MicroscopeViewModel) {
     val lens = s.lens ?: return
@@ -761,7 +753,6 @@ private fun BoxScope.ExposurePanel(s: UiState, vm: MicroscopeViewModel) {
     }
 }
 
-/** The measuring line: drag either end; its length is shown beside it. */
 @Composable
 private fun RulerOverlay(s: UiState, vm: MicroscopeViewModel) {
     val measurer = rememberTextMeasurer()
@@ -779,7 +770,6 @@ private fun RulerOverlay(s: UiState, vm: MicroscopeViewModel) {
                 val r = vm.ui.value.ruler
                 val d0 = (down.position - Offset(r.x0 * size.width, r.y0 * size.height)).getDistance()
                 val d1 = (down.position - Offset(r.x1 * size.width, r.y1 * size.height)).getDistance()
-                // Only a touch on an end belongs to the ruler; anything else pans, zooms or focuses.
                 val end = if (d0 <= d1 && d0 < grab) 0 else if (d1 < grab) 1 else return@awaitEachGesture
                 down.consume()
                 while (true) {
@@ -820,7 +810,6 @@ private fun RulerOverlay(s: UiState, vm: MicroscopeViewModel) {
     }
 }
 
-/** Calibration state of the scale, with the way to calibrate it. */
 @Composable
 private fun BoxScope.MeasureBar(s: UiState, onCalibrate: () -> Unit) {
     val status = when {
@@ -842,7 +831,6 @@ private fun BoxScope.MeasureBar(s: UiState, onCalibrate: () -> Unit) {
     }
 }
 
-/** Asks what the measuring line spans on a reference (a ruler division, a pin pitch). */
 @Composable
 private fun CalibrateDialog(s: UiState, vm: MicroscopeViewModel, onDone: () -> Unit) {
     var text by remember { mutableStateOf("") }
